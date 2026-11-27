@@ -204,6 +204,40 @@ TEST(ModelLoaderTest, LoadModelWithDynamicBatchResolvesToOne)
     ASSERT_TRUE(imported.has_value()) << imported.error().message;
     EXPECT_EQ(imported->getInputShape(), (std::vector<size_t>{1, 100}));
     EXPECT_EQ(imported->getOutputShape(), (std::vector<size_t>{1, 100}));
+    /// The resolved 1 stays a dynamic dimension in the IR, so batched inference may widen it.
+    EXPECT_TRUE(imported->supportsBatching());
+}
+
+/// A model exported with a fixed batch of 1 loads like one with a dynamic batch, but must not be batched.
+TEST(ModelLoaderTest, LoadModelWithFixedBatchOfOneDoesNotSupportBatching)
+{
+    if (!inferenceEnabled())
+    {
+        GTEST_SKIP() << "OpenVINO import unavailable in this environment";
+    }
+
+    const std::string path = std::string(INFERENCE_TEST_DATA) + "/tiny_identity.onnx";
+    auto imported = importModel(path);
+    ASSERT_TRUE(imported.has_value()) << imported.error().message;
+    EXPECT_EQ(imported->getInputShape(), (std::vector<size_t>{1, 100}));
+    EXPECT_FALSE(imported->supportsBatching());
+}
+
+/// A model whose input batch is dynamic but whose output does not grow with it (here a sum over the batch) cannot be
+/// sliced into one result per tuple, so it must not be batched.
+TEST(ModelLoaderTest, LoadModelWithBatchCollapsingOutputDoesNotSupportBatching)
+{
+    if (!inferenceEnabled())
+    {
+        GTEST_SKIP() << "OpenVINO import unavailable in this environment";
+    }
+
+    const std::string path = std::string(INFERENCE_TEST_DATA) + "/tiny_dynamic_batch_collapse.onnx";
+    auto imported = importModel(path);
+    ASSERT_TRUE(imported.has_value()) << imported.error().message;
+    EXPECT_EQ(imported->getInputShape(), (std::vector<size_t>{1, 100}));
+    EXPECT_EQ(imported->getOutputShape(), (std::vector<size_t>{1, 100}));
+    EXPECT_FALSE(imported->supportsBatching());
 }
 
 /// A fixed batch above 1 cannot be fed one tuple at a time.

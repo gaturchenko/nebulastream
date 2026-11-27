@@ -40,11 +40,19 @@ public:
     InferenceRuntime& operator=(InferenceRuntime&&) noexcept;
 
     /// Create the runtime session from the compiled model and allocate the input
-    /// and output byte buffers. Must be called exactly once.
-    void setup(const CompiledModel& model);
+    /// and output byte buffers. Must be called exactly once. With `batchSize` > 1 the
+    /// model's leading (batch) dimension is set to `batchSize`: the input buffer then
+    /// holds `batchSize` tuples back to back, each `getInputSize() / batchSize` bytes,
+    /// and the output buffer holds their results in the same order.
+    void setup(const CompiledModel& model, size_t batchSize = 1);
 
     /// Run inference: read from the owned input buffer, write into the owned output buffer.
     void infer();
+
+    /// Run inference on `input`, which holds `getInputSize()` bytes laid out like the owned input buffer, and write
+    /// into the owned output buffer. Lets a caller hand its own memory to the model without copying it first. `input`
+    /// only has to stay valid during the call.
+    void infer(std::byte* input);
 
     /// Raw byte pointer into the input / output buffer. Callers (nautilus-generated
     /// code) write/read directly instead of going through per-element helpers.
@@ -56,12 +64,15 @@ public:
 
     [[nodiscard]] size_t getOutputSize() const { return outputSize; }
 
+    [[nodiscard]] size_t getBatchSize() const { return batchSize; }
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 
     std::vector<size_t> inputShape;
     size_t nDim = 0;
+    size_t batchSize = 1;
     std::string functionName;
 
     /// NOLINTNEXTLINE(modernize-avoid-c-arrays) dynamic byte buffer requires array form

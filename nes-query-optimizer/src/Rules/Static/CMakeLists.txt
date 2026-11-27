@@ -12,6 +12,7 @@
 
 add_source_files(nes-query-optimizer
         DecideJoinTypesRule.cpp
+        DecideInferenceBatchingRule.cpp
         DecideMemoryLayoutRule.cpp
         PredicatePushdownRule.cpp
         RedundantProjectionRemovalRule.cpp
@@ -22,6 +23,7 @@ add_source_files(nes-query-optimizer
         OriginIdInferenceRule.cpp)
 
 add_registry_entry(PlanRule DecideJoinTypesRule KEY DecideJoinTypes)
+add_registry_entry(PlanRule DecideInferenceBatchingRule KEY DecideInferenceBatching)
 add_registry_entry(PlanRule DecideMemoryLayoutRule KEY DecideMemoryLayout)
 add_registry_entry(PlanRule PredicatePushdownRule KEY PredicatePushdown)
 add_registry_entry(PlanRule RedundantProjectionRemovalRule KEY RedundantProjectionRemoval)

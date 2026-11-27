@@ -48,6 +48,7 @@ struct ReflectedImportedModel
     std::optional<std::string> functionName;
     std::optional<std::vector<size_t>> inputShape;
     std::optional<std::vector<size_t>> outputShape;
+    std::optional<bool> dynamicBatch;
 };
 
 struct
@@ -136,7 +137,8 @@ Reflected Reflector<ImportedModel>::operator()(const ImportedModel& model, const
             .modelWeights = std::make_optional(bytesToBase64(model.getBackendModel().modelWeightsView())),
             .functionName = std::make_optional(model.getFunctionName()),
             .inputShape = std::make_optional(model.getInputShape()),
-            .outputShape = std::make_optional(model.getOutputShape())});
+            .outputShape = std::make_optional(model.getOutputShape()),
+            .dynamicBatch = std::make_optional(model.supportsBatching())});
 }
 
 ImportedModel Unreflector<ImportedModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
@@ -148,7 +150,8 @@ ImportedModel Unreflector<ImportedModel>::operator()(const Reflected& rfl, const
             .modelWeights = base64ToBytes(reflected.modelWeights.value_or(std::string{}))},
         reflected.functionName.value_or(std::string{}),
         reflected.inputShape.value_or(std::vector<size_t>{}),
-        reflected.outputShape.value_or(std::vector<size_t>{})};
+        reflected.outputShape.value_or(std::vector<size_t>{}),
+        reflected.dynamicBatch.value_or(false)};
 }
 
 Reflected Reflector<RegisteredModel>::operator()(const RegisteredModel& model, const ReflectionContext& context) const
