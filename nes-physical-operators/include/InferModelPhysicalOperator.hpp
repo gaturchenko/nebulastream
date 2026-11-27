@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include <Inference/ModelTensorAccess.hpp>
 #include <Interface/Record.hpp>
 
 #include <Identifiers/QualifiedIdentifier.hpp>
@@ -39,12 +40,7 @@ struct ThreadLocalRuntimeWrapper;
 class InferModelPhysicalOperator final : public PhysicalOperatorConcept
 {
 public:
-    InferModelPhysicalOperator(
-        CompiledModel model,
-        std::vector<QualifiedIdentifier> inputFieldNames,
-        std::vector<QualifiedIdentifier> outputFieldNames,
-        bool varsizedInput,
-        bool varsizedOutput);
+    InferModelPhysicalOperator(CompiledModel model, ModelTensorAccess tensors);
 
     void setup(ExecutionContext& executionCtx, CompilationContext& compilationContext) const override;
     void execute(ExecutionContext& ctx, Record& record) const override;
@@ -57,11 +53,7 @@ private:
     /// shared_ptr to keep `PhysicalOperator` copyable (its type-erasure returns the concrete
     /// op by value) while giving us a stable address we can pass into `nautilus::invoke`.
     std::shared_ptr<detail::ThreadLocalRuntimeWrapper> threadLocal;
-    std::vector<QualifiedIdentifier> inputFieldNames;
-    std::vector<QualifiedIdentifier> outputFieldNames;
-    size_t outputSize;
-    bool varsizedInput;
-    bool varsizedOutput;
+    ModelTensorAccess tensors;
     std::optional<PhysicalOperator> child;
 };
 

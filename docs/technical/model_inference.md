@@ -167,15 +167,79 @@ allocates one `InferenceRuntime` per worker thread, each of which:
 Per record, the operator:
 
 1. Writes the input fields into the runtime's input buffer (one f32 slot
-   per FLOAT32 field, or a `memcpy` of the whole VARSIZED blob for the
-   single-field bulk-byte case).
+   per FLOAT32 field, or a `memcpy` of the VARSIZED blob for the
+   single-field bulk-byte case, truncated or zero-padded to the model's input size).
 2. Invokes the runtime, which wraps the I/O buffers as `ov::Tensor`s over the
    existing memory (no copy) and calls `infer()`.
 3. Reads the output buffer back into the record.
 
-There are no batch optimizations. Each tuple is fed in and read out
-individually, even though OpenVINO supports batched inputs in principle —
-this is the most obvious place to optimize next.
+### 6. Batched execution
+
+With `optimizer.inference_batch_size` above 1 (default 1), the
+`DecideInferenceBatching` rule attaches an `InferenceBatchingTrait` to every
+`InferModelLogicalOperator` whose model declares a dynamic batch dimension and whose output
+grows with it. The importer checks the latter by reshaping the model to a batch of 2 and
+expecting the output's leading dimension to go from 1 to 2. Models that reduce over the batch
+or emit per-sample results run one tuple at a time, with a warning. The importer resolves
+that dimension to 1 only in the shape metadata. In turn, the stored IR keeps it dynamic, so
+every runtime fills it with the batch size through `reshape`, and the output's
+leading dimension has to grow with the batch. A model exported with a fixed batch
+of 1 is not batched, as its graph may depend on that 1 elsewhere (a `Reshape` to
+`[1, -1]`, a softmax over axis 0, ...). It keeps processing one tuple at a time, with
+a warning. The compiled-model cache is keyed by IR payload
+and batch size. A partial batch is zero-padded, and each tuple's output is
+read from its own slot of the output tensor.
+
+Both strategies write a record's model input once, straight into its slot of
+the input tensor, and the model reads that tensor in place. The batch
+`PagedVector` only keeps the record's other fields
+(`ModelTensorAccess::makeBatchLayout`). As the operator passes all input fields
+through, the model-input fields are restored from the tensor slot when the
+batch is emitted. Here, FLOAT32 fields are read back, while a VARSIZED blob points into
+its slot with its original length, kept in a hidden field. A blob longer than
+the model input is truncated in the tensor, so a full copy of it is kept outside
+the batch in an unpooled buffer, and a second hidden field holds the copy's handle.
+Shorter and fitting blobs, in turn, take no extra memory.
+A batch record without any other field gets a one-byte placeholder.
+
+The optimizer rule picks one of two strategies:
+- **Intra-buffer** (default): `BatchInferModelPhysicalOperator` gathers the
+  records of one input buffer in a thread-local, buffer-backed `PagedVector`,
+  and their model inputs in the worker's own input tensor.
+  It infers whenever the batch is full, and again for the remainder when the
+  buffer closes. Records leave in input order and within the task of their
+  input buffer, so sequence numbers, watermarks and ordering are untouched,
+  and no pipeline breaker is needed. A batch is bounded by the tuples of one
+  buffer. The compiled model always infers a full batch, so the remainder of a
+  buffer, and a whole buffer with fewer tuples than the batch size, is
+  zero-padded and costs as much as a full batch. Pick a batch size that
+  divides the input's tuples per buffer. Inputs with small buffers (join
+  output, slow sources) can cost up to batch-size times more model compute
+  with batching than without.
+- **Cross-buffer**, chosen when the operator consumes the results of a
+  windowed aggregation through stateless operators only. Such buffers carry a
+  handful of tuples per triggered window, so a batch has to span buffers.
+  `CrossBufferBatchingPhysicalOperator` ends the input pipeline and appends
+  every record to the batch the `BatchInferenceOperatorHandler` is gathering.
+  A batch is a single buffer: a `PagedVector` with the records inline,
+  followed by the batch's input tensor. It is pooled if it fits into a pooled buffer
+  and one is available, unpooled otherwise. A worker claims a slot of the
+  current batch with an atomic increment, writes the record and its model
+  input into it, and commits it with another. Only starting a new batch,
+  emitting a batch, and updating the watermark take the handler's lock.
+  Varsized values of the other fields, and full copies of oversized model
+  inputs, are unpooled children of the batch buffer. The worker whose commit
+  fills a batch numbers it under the lock and emits the batch buffer itself
+  after releasing it. `CrossBufferBatchInferModelPhysicalOperator` infers on
+  the tensor and scans the batch in the next pipeline.
+  The handler renumbers the emitted buffers 1, 2, ... and tracks the input
+  watermarks with a `MultiOriginWatermarkProcessor`. An emitted watermark never
+  exceeds the input watermark at the time the first record of any batch that
+  was not emitted yet arrived. When the
+  watermark advances without a full batch, the handler emits a watermark-only
+  buffer, as the window operators do. The partial batch left at the end of the
+  input is emitted when the input pipeline stops gracefully. A failed query
+  skips pipeline termination, so its partial batch is dropped.
 
 ## Constraints and known limitations
 
@@ -188,9 +252,10 @@ this is the most obvious place to optimize next.
 - A single tensor input and a single tensor output. Multi-input or
   multi-output graphs are rejected.
 - A dynamic dimension is resolved to an extent of 1 and logged as a warning.
-  Inference evaluates the model once per tuple, so a dynamic batch dimension is
-  exactly the shape that works, and a stock model does not have to be re-exported
-  to be usable. For a FLOAT32 schema the resolved shape is still checked against
+  Inference evaluates the model once per tuple unless batching is enabled (see
+  "Batched execution"), which widens this leading 1 to the batch size, so a dynamic
+  batch dimension is exactly the shape that works, and a stock model does not have
+  to be re-exported to be usable. For a FLOAT32 schema the resolved shape is still checked against
   the declared field count at registration, so a wrong resolution surfaces as an
   error there; a VARSIZED schema skips that check and trusts the resolution.
 - An input tensor of rank >= 2 whose leading (batch) dimension is fixed above 1 is

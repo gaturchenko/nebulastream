@@ -34,6 +34,8 @@
 #include <Rules/Barriers/FixedPlanStructureBarrier.hpp>
 #include <Rules/PlanVisitor.hpp>
 #include <Rules/Semantic/LogicalSourceExpansionRule.hpp>
+#include <Rules/Static/DecideInferenceBatchingRule.hpp>
+#include <Traits/InferenceBatchingTrait.hpp>
 #include <Traits/OutputOriginIdsTrait.hpp>
 #include <Traits/Trait.hpp>
 #include <Traits/TraitSet.hpp>
@@ -45,6 +47,17 @@ namespace NES
 
 namespace
 {
+
+bool assignsOriginId(const LogicalOperator& op)
+{
+    if (op.tryGetAs<OriginIdAssigner>().has_value())
+    {
+        return true;
+    }
+    const auto batching = getTrait<InferenceBatchingTrait>(op.getTraitSet());
+    return batching.has_value() && batching.value().get().strategy == InferenceBatchingStrategy::CROSS_BUFFER;
+}
+
 LogicalOperator propagateOriginIds(const LogicalOperator& op, const std::vector<LogicalOperator>& children, OriginId& lastOriginId)
 {
     std::vector<OutputOriginIdsTrait> childOriginIds;
@@ -57,7 +70,7 @@ LogicalOperator propagateOriginIds(const LogicalOperator& op, const std::vector<
 
     auto traitSet = op.getTraitSet();
 
-    if (op.tryGetAs<OriginIdAssigner>().has_value())
+    if (assignsOriginId(op))
     {
         lastOriginId = OriginId{lastOriginId.getRawValue() + 1};
         const auto success = tryInsert(traitSet, OutputOriginIdsTrait{{lastOriginId}});
@@ -79,7 +92,7 @@ LogicalOperator propagateOriginIds(const LogicalOperator& op, const std::vector<
 /// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 std::set<std::type_index> OriginIdInferenceRule::needs() const
 {
-    return {typeid(FixedPlanStructureBarrier)};
+    return {typeid(FixedPlanStructureBarrier), typeid(DecideInferenceBatchingRule)};
 }
 
 /// NOLINTNEXTLINE(readability-convert-member-functions-to-static)

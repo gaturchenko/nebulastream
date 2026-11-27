@@ -52,10 +52,12 @@ InferenceRuntime::~InferenceRuntime() = default;
 InferenceRuntime::InferenceRuntime(InferenceRuntime&&) noexcept = default;
 InferenceRuntime& InferenceRuntime::operator=(InferenceRuntime&&) noexcept = default;
 
-void InferenceRuntime::setup(const CompiledModel& model)
+void InferenceRuntime::setup(const CompiledModel& model, const size_t batchSize)
 {
+    PRECONDITION(batchSize > 0, "Inference batch size must be larger than zero");
     impl->backend = createRuntimeBackend();
-    auto metadata = impl->backend->setup(model);
+    auto metadata = impl->backend->setup(model, batchSize);
+    this->batchSize = batchSize;
 
     this->inputShape = std::move(metadata.inputShape);
     this->nDim = metadata.nDim;
@@ -71,12 +73,18 @@ void InferenceRuntime::setup(const CompiledModel& model)
 
 void InferenceRuntime::infer()
 {
+    infer(inputData.get());
+}
+
+void InferenceRuntime::infer(std::byte* input)
+{
     if (impl->backend == nullptr)
     {
         throw NES::InferenceRuntimeFailure("Model Execution failed. Runtime backend was not set up");
     }
+    PRECONDITION(input != nullptr, "Inference input must not be null");
 
-    impl->backend->infer(inputData.get(), inputSize, outputData.get(), outputSize);
+    impl->backend->infer(input, inputSize, outputData.get(), outputSize);
 }
 
 }

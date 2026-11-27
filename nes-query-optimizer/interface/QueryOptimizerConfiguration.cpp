@@ -14,6 +14,7 @@
 
 #include <QueryOptimizerConfiguration.hpp>
 
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <Configurations/ConfigField.hpp>
@@ -54,18 +55,38 @@ const ConfigField<StreamJoinStrategy> JOIN_STRATEGY{
     },
     StreamJoinStrategy::OPTIMIZER_CHOOSES,
     "OPTIMIZER_CHOOSES"};
+
+const ConfigField<uint64_t> INFERENCE_BATCH_SIZE{
+    Identifier::parse("inference_batch_size"),
+    "Inference Batch Size",
+    [](const ConfigLiteral& literal)
+    {
+        return tryGetOr<int64_t>(literal, expectedType<uint64_t>())
+            .and_then(narrowConfigValue<int64_t, uint64_t>)
+            .and_then(
+                [](const uint64_t value) -> std::expected<uint64_t, Exception>
+                {
+                    if (value == 0)
+                    {
+                        return std::unexpected{InvalidConfigParameter("Inference batch size cannot be zero")};
+                    }
+                    return value;
+                });
+    },
+    uint64_t{1}};
 /// NOLINTEND(bugprone-throwing-static-initialization)
 
 }
 
 Schema<QualifiedErasedConfigField, Ordered> QueryOptimizerConfiguration::getConfigSchema()
 {
-    return createConfigSchema(Identifier::parse("optimizer"), JOIN_STRATEGY, QueryOptimizerNetworkConfiguration::getConfigSchema());
+    return createConfigSchema(
+        Identifier::parse("optimizer"), JOIN_STRATEGY, INFERENCE_BATCH_SIZE, QueryOptimizerNetworkConfiguration::getConfigSchema());
 }
 
 QueryOptimizerConfiguration QueryOptimizerConfiguration::fromConfig(const InstantiatedConfig& config)
 {
-    return {config.get(JOIN_STRATEGY), QueryOptimizerNetworkConfiguration::fromConfig(config)};
+    return {config.get(JOIN_STRATEGY), QueryOptimizerNetworkConfiguration::fromConfig(config), config.get(INFERENCE_BATCH_SIZE)};
 }
 
 }

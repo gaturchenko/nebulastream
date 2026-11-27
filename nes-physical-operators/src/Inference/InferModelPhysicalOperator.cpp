@@ -14,158 +14,45 @@
 
 #include <InferModelPhysicalOperator.hpp>
 
-#include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
-#include <vector>
 
-#include <DataTypes/DataType.hpp>
-#include <DataTypes/VarVal.hpp>
-#include <DataTypes/VariableSizedData.hpp>
-#include <Identifiers/Identifiers.hpp>
+#include <Inference/ModelTensorAccess.hpp>
+#include <Inference/ThreadLocalRuntimeWrapper.hpp>
 #include <Interface/Record.hpp>
-#include <nautilus/function.hpp>
-#include <nautilus/std/cstring.h>
-#include <InferenceRuntime.hpp>
-#include <val_ptr.hpp>
-
-#include <Identifiers/QualifiedIdentifier.hpp>
-#include <Arena.hpp>
 #include <CompilationContext.hpp>
 #include <ExecutionContext.hpp>
 #include <Model.hpp>
 #include <PhysicalOperator.hpp>
 #include <PipelineExecutionContext.hpp>
-#include <static.hpp>
-#include <val_arith.hpp>
-
-namespace NES::detail
-{
-
-/// Per-operator pool of inference runtimes, one per worker thread. Owns the
-/// compiled model (for deferred init at setup) and the thread-local runtime
-/// vector.
-struct ThreadLocalRuntimeWrapper
-{
-    explicit ThreadLocalRuntimeWrapper(CompiledModel model) : model(std::move(model)) { }
-
-    void setup(size_t numThreads)
-    {
-        wrappers.clear();
-        wrappers.reserve(numThreads);
-        for (size_t i = 0; i < numThreads; ++i)
-        {
-            wrappers.emplace_back();
-            wrappers.back().setup(model);
-        }
-    }
-
-    [[nodiscard]] InferenceRuntime& getHandle(WorkerThreadId thread) { return wrappers[thread.getRawValue() % wrappers.size()]; }
-
-    CompiledModel model;
-    std::vector<InferenceRuntime> wrappers;
-};
-
-}
+#include <function.hpp>
 
 namespace NES
 {
 
-namespace
+InferModelPhysicalOperator::InferModelPhysicalOperator(CompiledModel model, ModelTensorAccess tensors)
+    : threadLocal(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), 1)), tensors(std::move(tensors))
 {
-
-using detail::ThreadLocalRuntimeWrapper;
-
-void setupSessions(ThreadLocalRuntimeWrapper* twl, PipelineExecutionContext* pec)
-{
-    twl->setup(pec->getNumberOfWorkerThreads());
-}
-
-int8_t* getInputBuffer(ThreadLocalRuntimeWrapper* twl, WorkerThreadId thread)
-{
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
-    return reinterpret_cast<int8_t*>(twl->getHandle(thread).getInputData());
-}
-
-int8_t* getOutputBuffer(ThreadLocalRuntimeWrapper* twl, WorkerThreadId thread)
-{
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
-    return reinterpret_cast<int8_t*>(twl->getHandle(thread).getOutputData());
-}
-
-void infer(ThreadLocalRuntimeWrapper* twl, WorkerThreadId thread)
-{
-    twl->getHandle(thread).infer();
-}
-
-}
-
-InferModelPhysicalOperator::InferModelPhysicalOperator(
-    CompiledModel model,
-    std::vector<QualifiedIdentifier> inputFieldNames,
-    std::vector<QualifiedIdentifier> outputFieldNames,
-    bool varsizedInput,
-    bool varsizedOutput)
-    : inputFieldNames(std::move(inputFieldNames))
-    , outputFieldNames(std::move(outputFieldNames))
-    , outputSize(model.outputSize())
-    , varsizedInput(varsizedInput)
-    , varsizedOutput(varsizedOutput)
-{
-    threadLocal = std::make_shared<ThreadLocalRuntimeWrapper>(std::move(model));
 }
 
 void InferModelPhysicalOperator::setup(ExecutionContext& executionCtx, CompilationContext& compilationContext) const
 {
     setupChild(executionCtx, compilationContext);
-    nautilus::invoke(setupSessions, nautilus::val<ThreadLocalRuntimeWrapper*>(threadLocal.get()), executionCtx.pipelineContext);
+    nautilus::invoke(
+        detail::setupRuntimesProxy, nautilus::val<detail::ThreadLocalRuntimeWrapper*>(threadLocal.get()), executionCtx.pipelineContext);
 }
 
 void InferModelPhysicalOperator::execute(ExecutionContext& ctx, Record& record) const
 {
-    const auto runtime = nautilus::val<ThreadLocalRuntimeWrapper*>(threadLocal.get());
-    const auto inputBuffer = nautilus::invoke(getInputBuffer, runtime, ctx.workerThreadId);
+    const auto runtime = nautilus::val<detail::ThreadLocalRuntimeWrapper*>(threadLocal.get());
+    const auto inputBuffer = nautilus::invoke(detail::getInputTensorProxy, runtime, ctx.workerThreadId);
+    tensors.writeInput(record, inputBuffer);
 
-    if (varsizedInput)
-    {
-        const auto& value = record.read(inputFieldNames.at(0));
-        auto varSized = value.getRawValueAs<VariableSizedData>();
-        nautilus::memcpy(inputBuffer, varSized.getContent(), varSized.getSize());
-    }
-    else
-    {
-        for (nautilus::static_val<size_t> i = 0; i < inputFieldNames.size(); ++i)
-        {
-            const auto value = record.read(inputFieldNames.at(nautilus::static_val<int>(i)));
-            const auto memPos = inputBuffer + nautilus::val<uint64_t>(i * sizeof(float));
-            value.writeToMemory(memPos);
-        }
-    }
+    nautilus::invoke(detail::inferProxy, runtime, ctx.workerThreadId);
 
-    nautilus::invoke(infer, runtime, ctx.workerThreadId);
-
-    const auto outputBuffer = nautilus::invoke(getOutputBuffer, runtime, ctx.workerThreadId);
-
-    if (varsizedOutput)
-    {
-        const auto outputSizeBytes = nautilus::val<uint64_t>(outputSize);
-        auto output = ctx.pipelineMemoryProvider.arena.allocateVariableSizedData(outputSizeBytes);
-        nautilus::memcpy(output.getContent(), outputBuffer, outputSizeBytes);
-        record.write(outputFieldNames.at(0), VarVal(output));
-    }
-    else
-    {
-        const DataType floatType{DataType::Type::FLOAT32, DataType::NULLABLE::NOT_NULLABLE};
-        for (nautilus::static_val<size_t> i = 0; i < outputFieldNames.size(); ++i)
-        {
-            const auto memPos = outputBuffer + nautilus::val<uint64_t>(i * sizeof(float));
-            const auto result = VarVal::readNonNullableVarValFromMemory(memPos, floatType);
-            record.write(outputFieldNames.at(i), result);
-        }
-    }
+    const auto outputBuffer = nautilus::invoke(detail::getOutputTensorProxy, runtime, ctx.workerThreadId);
+    tensors.readOutput(ctx, record, outputBuffer);
 
     executeChild(ctx, record);
 }

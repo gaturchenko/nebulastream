@@ -35,7 +35,8 @@ class RuntimeBackend
 public:
     virtual ~RuntimeBackend() = default;
 
-    virtual RuntimeMetadata setup(const CompiledModel& model) = 0;
+    /// Sets the backend up for `batchSize` (1 by default) tuples per inference.
+    virtual RuntimeMetadata setup(const CompiledModel& model, size_t batchSize) = 0;
     virtual void infer(std::byte* inputBuffer, size_t inputBufferSize, std::byte* outputBuffer, size_t outputBufferSize) = 0;
 };
 }

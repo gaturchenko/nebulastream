@@ -22,12 +22,22 @@
 
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/UnboundField.hpp>
+#include <DataTypes/UnboundSchema.hpp>
 #include <Identifiers/QualifiedIdentifier.hpp>
+#include <Inference/BatchInferModelPhysicalOperator.hpp>
+#include <Inference/BatchInferenceOperatorHandler.hpp>
+#include <Inference/CrossBufferBatchInferModelPhysicalOperator.hpp>
+#include <Inference/CrossBufferBatchingPhysicalOperator.hpp>
+#include <Inference/ModelTensorAccess.hpp>
+#include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <LoweringRules/AbstractLoweringRule.hpp>
 #include <Operators/InferModelLogicalOperator.hpp>
 #include <Operators/LogicalOperator.hpp>
+#include <Runtime/Execution/OperatorHandler.hpp>
 #include <Schema/Schema.hpp>
+#include <Traits/InferenceBatchingTrait.hpp>
 #include <Traits/MemoryLayoutTypeTrait.hpp>
+#include <Traits/OutputOriginIdsTrait.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <Util/SchemaFactory.hpp>
 #include <ErrorHandling.hpp>
@@ -59,7 +69,7 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
     /// Create the physical operator. Both input and output field names come from the model's
     /// declared schema. The runtime `record.read` lookup matches by canonical identifier text,
     /// and `withInferredSchema` already verified the child carries fields with these names.
-    /// The operator owns its own thread-local runtime pool; no OperatorHandler needed.
+    /// The inference operators own their thread-local runtime pools, while cross-buffer batching needs an OperatorHandler.
     const auto toIdList = [](const auto& fields)
     {
         return fields
@@ -73,10 +83,8 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
     const auto& modelOutputs = inferModelOp.get().getModel().getSchema().outputs;
     const bool varsizedInput = modelInputs.size() > 0 && modelInputs.begin()->getDataType().isType(DataType::Type::VARSIZED);
     const bool varsizedOutput = modelOutputs.size() > 0 && modelOutputs.begin()->getDataType().isType(DataType::Type::VARSIZED);
-    auto physicalOperator
-        = InferModelPhysicalOperator(std::move(model), toIdList(modelInputs), toIdList(modelOutputs), varsizedInput, varsizedOutput);
-
-    NES_DEBUG("Lowering InferModel operator for model '{}' to InferModelPhysicalOperator", inferModelOp.get().getModel().getName())
+    ModelTensorAccess tensors(
+        toIdList(modelInputs), toIdList(modelOutputs), varsizedInput, varsizedOutput, model.inputSize(), model.outputSize());
 
     const auto memoryLayoutTypeTrait = logicalOperator.getTraitSet().tryGet<MemoryLayoutTypeTrait>();
     PRECONDITION(memoryLayoutTypeTrait.has_value(), "Expected a memory layout type trait");
@@ -85,16 +93,82 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
     const auto physicalOutputSchema = createPhysicalOutputSchema(logicalOperator.getTraitSet());
     const auto physicalInputSchema = createPhysicalOutputSchema(inferModelOp.get().getChildren().at(0).getTraitSet());
 
-    const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
-        physicalOperator,
+    const auto batching = logicalOperator.getTraitSet().tryGet<InferenceBatchingTrait>();
+    if (!batching.has_value())
+    {
+        NES_DEBUG("Lowering InferModel operator for model '{}' to InferModelPhysicalOperator", inferModelOp.get().getModel().getName())
+        const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
+            InferModelPhysicalOperator(std::move(model), std::move(tensors)),
+            physicalInputSchema,
+            physicalOutputSchema,
+            memoryLayoutType,
+            memoryLayoutType,
+            PhysicalOperatorWrapper::PipelineLocation::INTERMEDIATE);
+        std::vector leaves(logicalOperator.getChildren().size(), wrapper);
+        return {.root = wrapper, .leaves = {leaves}};
+    }
+
+    /// A batch holds the records as they enter the operator, so their model outputs can be attached after inference.
+    /// Their model inputs are written straight into the input tensor, so the batch only keeps their other fields.
+    const auto batchSize = batching.value()->batchSize;
+
+    if (batching.value()->strategy == InferenceBatchingStrategy::INTRA_BUFFER)
+    {
+        NES_DEBUG(
+            "Lowering InferModel operator for model '{}' to BatchInferModelPhysicalOperator with batch size {}",
+            inferModelOp.get().getModel().getName(),
+            batchSize)
+        const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
+            BatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize),
+            physicalInputSchema,
+            physicalOutputSchema,
+            memoryLayoutType,
+            memoryLayoutType,
+            PhysicalOperatorWrapper::PipelineLocation::INTERMEDIATE);
+        std::vector leaves(logicalOperator.getChildren().size(), wrapper);
+        return {.root = wrapper, .leaves = {leaves}};
+    }
+
+    /// Cross-buffer batching ends the input pipeline in a batching operator and starts a new pipeline at the inference.
+    /// The handler renumbers the batches under the operator's own output origin (see OriginIdInferenceRule).
+    const auto outputOriginIds = logicalOperator.getTraitSet().get<OutputOriginIdsTrait>();
+    PRECONDITION(std::ranges::size(*outputOriginIds) == 1, "Cross-buffer batched inference expects one output origin id");
+    const auto inputOriginIds = inferModelOp.get().getChildren().at(0).getTraitSet().get<OutputOriginIdsTrait>();
+
+    NES_DEBUG(
+        "Lowering InferModel operator for model '{}' to cross-buffer batched inference with batch size {}",
+        inferModelOp.get().getModel().getName(),
+        batchSize)
+    const auto handlerId = getNextOperatorHandlerId();
+    auto handler = std::make_shared<BatchInferenceOperatorHandler>(
+        *inputOriginIds | std::ranges::to<std::vector>(),
+        (*outputOriginIds)[0],
+        batchSize,
+        getSizeInBytes(tensors.makeBatchLayout(physicalInputSchema)->getSchema()),
+        tensors.getInputTupleSize());
+
+    auto batchingWrapper = std::make_shared<PhysicalOperatorWrapper>(
+        CrossBufferBatchingPhysicalOperator(handlerId, tensors, physicalInputSchema),
+        physicalInputSchema,
+        physicalInputSchema,
+        memoryLayoutType,
+        memoryLayoutType,
+        handlerId,
+        handler,
+        PhysicalOperatorWrapper::PipelineLocation::EMIT);
+    auto inferenceWrapper = std::make_shared<PhysicalOperatorWrapper>(
+        CrossBufferBatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize),
         physicalInputSchema,
         physicalOutputSchema,
         memoryLayoutType,
         memoryLayoutType,
-        PhysicalOperatorWrapper::PipelineLocation::INTERMEDIATE);
+        handlerId,
+        handler,
+        PhysicalOperatorWrapper::PipelineLocation::SCAN,
+        std::vector{batchingWrapper});
 
-    std::vector leaves(logicalOperator.getChildren().size(), wrapper);
-    return {.root = wrapper, .leaves = {leaves}};
+    std::vector leaves(logicalOperator.getChildren().size(), batchingWrapper);
+    return {.root = inferenceWrapper, .leaves = {leaves}};
 }
 
 }
