@@ -36,6 +36,7 @@
 #include <Runtime/Execution/OperatorHandler.hpp>
 #include <Schema/Schema.hpp>
 #include <Traits/InferenceBatchingTrait.hpp>
+#include <Traits/InferenceExecutionTrait.hpp>
 #include <Traits/MemoryLayoutTypeTrait.hpp>
 #include <Traits/OutputOriginIdsTrait.hpp>
 #include <Util/Logger/Logger.hpp>
@@ -43,6 +44,7 @@
 #include <ErrorHandling.hpp>
 #include <InferModelPhysicalOperator.hpp>
 #include <Inference.hpp>
+#include <InferenceOptions.hpp>
 #include <LoweringRuleRegistry.hpp>
 #include <Model.hpp>
 #include <PhysicalOperator.hpp>
@@ -59,7 +61,9 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
     /// lowering so the coordinator only ships the imported IR across the wire. The
     /// schema and signature travel with the `ImportedModel` and are propagated by
     /// `compileModel`, so no extra wiring is needed here.
-    auto compiled = compileModel(inferModelOp.get().getModel().getImported());
+    const auto execution = logicalOperator.getTraitSet().tryGet<InferenceExecutionTrait>();
+    const auto options = execution.has_value() ? execution.value()->options : InferenceOptions{};
+    auto compiled = compileModel(inferModelOp.get().getModel().getImported(), options);
     if (!compiled)
     {
         throw CannotLoadModel("Failed to compile model during lowering: {}", compiled.error().message);

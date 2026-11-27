@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <string>
 
+#include <InferenceOptions.hpp>
 #include <Model.hpp>
 
 namespace NES
@@ -36,7 +37,7 @@ struct CompileError
 /// Import a model from a file.
 std::expected<ImportedModel, ImportError> importModel(const std::filesystem::path& modelPath);
 
-/// Compile a previously imported model so it can be executed by the runtime.
-std::expected<CompiledModel, CompileError> compileModel(const ImportedModel& imported);
+/// Compile a previously imported model so it can be executed by the runtime with `options`.
+std::expected<CompiledModel, CompileError> compileModel(const ImportedModel& imported, const InferenceOptions& options = {});
 
 }

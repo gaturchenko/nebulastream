@@ -19,6 +19,7 @@
 #include <Configurations/InstantiatedConfigValue.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
+#include <InferenceOptions.hpp>
 #include <QueryOptimizerNetworkConfiguration.hpp>
 
 namespace NES
@@ -37,14 +38,20 @@ struct QueryOptimizerConfiguration
 
     QueryOptimizerConfiguration() = delete;
 
-    QueryOptimizerConfiguration(StreamJoinStrategy joinStrategy, QueryOptimizerNetworkConfiguration network, uint64_t inferenceBatchSize)
-        : joinStrategy(joinStrategy), network(network), inferenceBatchSize(inferenceBatchSize)
+    QueryOptimizerConfiguration(
+        StreamJoinStrategy joinStrategy,
+        QueryOptimizerNetworkConfiguration network,
+        uint64_t inferenceBatchSize,
+        InferenceOptions inferenceOptions = {})
+        : joinStrategy(joinStrategy), network(network), inferenceBatchSize(inferenceBatchSize), inferenceOptions(inferenceOptions)
     {
     }
 
     StreamJoinStrategy joinStrategy;
     QueryOptimizerNetworkConfiguration network;
     uint64_t inferenceBatchSize;
+    /// How every InferModel operator executes its model.
+    InferenceOptions inferenceOptions;
 
     static QueryOptimizerConfiguration fromConfig(const InstantiatedConfig& config);
 };
