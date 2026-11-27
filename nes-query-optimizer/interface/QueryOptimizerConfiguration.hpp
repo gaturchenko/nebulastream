@@ -37,13 +37,14 @@ struct QueryOptimizerConfiguration
 
     QueryOptimizerConfiguration() = delete;
 
-    QueryOptimizerConfiguration(StreamJoinStrategy joinStrategy, QueryOptimizerNetworkConfiguration network)
-        : joinStrategy(joinStrategy), network(network)
+    QueryOptimizerConfiguration(StreamJoinStrategy joinStrategy, QueryOptimizerNetworkConfiguration network, uint64_t inferenceBatchSize)
+        : joinStrategy(joinStrategy), network(network), inferenceBatchSize(inferenceBatchSize)
     {
     }
 
     StreamJoinStrategy joinStrategy;
     QueryOptimizerNetworkConfiguration network;
+    uint64_t inferenceBatchSize;
 
     static QueryOptimizerConfiguration fromConfig(const InstantiatedConfig& config);
 };

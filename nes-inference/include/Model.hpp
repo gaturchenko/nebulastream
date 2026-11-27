@@ -114,6 +114,8 @@ class Model
     std::string functionName;
     std::vector<size_t> inputShape;
     std::vector<size_t> outputShape;
+    /// Whether the model declares its leading (batch) input dimension as dynamic and its output grows with that batch.
+    bool dynamicBatch = false;
 
     template <typename OtherTag>
     friend class Model;
@@ -122,8 +124,13 @@ class Model
     friend struct Reflector<Model<Imported_>>;
     friend struct Unreflector<Model<Imported_>>;
 
-    Model(detail::OpenVinoModel model, std::string fnName, std::vector<size_t> inShape, std::vector<size_t> outShape)
-        : backendModel(std::move(model)), functionName(std::move(fnName)), inputShape(std::move(inShape)), outputShape(std::move(outShape))
+    Model(
+        detail::OpenVinoModel model, std::string fnName, std::vector<size_t> inShape, std::vector<size_t> outShape, const bool dynamicBatch)
+        : backendModel(std::move(model))
+        , functionName(std::move(fnName))
+        , inputShape(std::move(inShape))
+        , outputShape(std::move(outShape))
+        , dynamicBatch(dynamicBatch)
     {
     }
 
@@ -136,6 +143,7 @@ class Model
         , functionName(std::move(other.functionName))
         , inputShape(std::move(other.inputShape))
         , outputShape(std::move(other.outputShape))
+        , dynamicBatch(other.dynamicBatch)
     {
     }
 
@@ -165,6 +173,11 @@ public:
     [[nodiscard]] const std::vector<size_t>& getOutputShape() const { return outputShape; }
 
     [[nodiscard]] size_t getNDim() const { return inputShape.size(); }
+
+    /// Batched inference widens the leading input dimension. That is only safe if the model declares it as dynamic:
+    /// a model exported with a fixed batch of 1 may depend on that 1 elsewhere in its graph. The output also has to
+    /// grow with the batch along its leading dimension, as it is sliced into one result per tuple.
+    [[nodiscard]] bool supportsBatching() const { return dynamicBatch; }
 
     [[nodiscard]] size_t getOutputDims() const { return outputShape.size(); }
 

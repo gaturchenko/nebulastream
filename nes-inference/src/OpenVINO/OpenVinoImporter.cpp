@@ -35,8 +35,10 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <openvino/core/model.hpp>
 #include <openvino/core/node_output.hpp>
 #include <openvino/core/partial_shape.hpp>
+#include <openvino/core/shape.hpp>
 #include <openvino/core/type/element_type.hpp>
 #include <scope_guard.hpp>
 
@@ -170,6 +172,38 @@ std::expected<void, ImportError> validateBatchDimension(const std::vector<size_t
                 fmt::join(shape, ", "))});
     }
     return {};
+}
+
+/// Whether the output of `model` grows with its batch: reshaping the input from a batch of 1 to a batch of 2 has to turn
+/// the output's leading dimension from 1 into 2. This is the layout batched inference relies on when it slices the output per tuple.
+/// Reshapes `model`, so its shapes must be read before.
+bool outputFollowsBatch(ov::Model& model, const std::vector<size_t>& inputShape, const std::vector<size_t>& outputShape)
+{
+    constexpr size_t probeBatchSize = 2;
+    if (inputShape.size() < 2 || outputShape.empty() || outputShape.front() != 1)
+    {
+        return false;
+    }
+    try
+    {
+        ov::Shape probeShape(inputShape.begin(), inputShape.end());
+        probeShape.front() = probeBatchSize;
+        model.reshape(probeShape);
+        const auto probedOutput = model.output(0).get_partial_shape();
+        if (probedOutput.is_dynamic() || probedOutput.size() != outputShape.size())
+        {
+            return false;
+        }
+        auto expected = outputShape;
+        expected.front() = probeBatchSize;
+        const auto probed = probedOutput.to_shape();
+        return std::ranges::equal(probed, expected);
+    }
+    catch (const std::exception& exception)
+    {
+        NES_DEBUG("Model cannot be reshaped to a batch of {}, so it runs unbatched: {}", probeBatchSize, exception.what());
+        return false;
+    }
 }
 
 template <typename NodeType>
@@ -326,6 +360,13 @@ std::expected<ImportedModel, ImportError> OpenVinoImporter::importModel(const st
         {
             return std::unexpected(outputShape.error());
         }
+        /// Remember whether the batch dimension was dynamic before it was resolved to 1, as only then may batched
+        /// inference widen it. A dynamic input batch alone is not enough as the output has to
+        /// grow along its leading dimension with the batch.
+        /// Models that reduce over the batch or emit per-sample results (detection boxes, say) do not, and they run unbatched.
+        const auto& inputPartialShape = input.get_partial_shape();
+        const bool dynamicBatch
+            = inputPartialShape.size() >= 2 && inputPartialShape[0].is_dynamic() && outputFollowsBatch(*model, *inputShape, *outputShape);
 
         return detail::ModelAccess::makeImported(
             detail::OpenVinoModel{
@@ -333,7 +374,8 @@ std::expected<ImportedModel, ImportError> OpenVinoImporter::importModel(const st
                 .modelWeights = detail::RefCountedByteBuffer::fromBytes(*binBytes)},
             {},
             std::move(*inputShape),
-            std::move(*outputShape));
+            std::move(*outputShape),
+            dynamicBatch);
     }
     catch (const std::exception& exception)
     {

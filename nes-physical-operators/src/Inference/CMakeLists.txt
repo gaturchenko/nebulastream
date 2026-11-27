@@ -12,4 +12,10 @@
 
 add_source_files(nes-physical-operators
         InferModelPhysicalOperator.cpp
+        ModelTensorAccess.cpp
+        ThreadLocalRuntimeWrapper.cpp
+        BatchInferModelPhysicalOperator.cpp
+        BatchInferenceOperatorHandler.cpp
+        CrossBufferBatchingPhysicalOperator.cpp
+        CrossBufferBatchInferModelPhysicalOperator.cpp
 )
