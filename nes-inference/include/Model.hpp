@@ -29,6 +29,7 @@
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
 #include <Util/Reflection.hpp>
+#include <InferenceOptions.hpp>
 
 namespace NES
 {
@@ -116,6 +117,8 @@ class Model
     std::vector<size_t> outputShape;
     /// Whether the model declares its leading (batch) input dimension as dynamic and its output grows with that batch.
     bool dynamicBatch = false;
+    /// How the model executes. Set when it is compiled, so an imported model always holds the defaults.
+    InferenceOptions options;
 
     template <typename OtherTag>
     friend class Model;
@@ -144,6 +147,7 @@ class Model
         , inputShape(std::move(other.inputShape))
         , outputShape(std::move(other.outputShape))
         , dynamicBatch(other.dynamicBatch)
+        , options(other.options)
     {
     }
 
@@ -178,6 +182,8 @@ public:
     /// a model exported with a fixed batch of 1 may depend on that 1 elsewhere in its graph. The output also has to
     /// grow with the batch along its leading dimension, as it is sliced into one result per tuple.
     [[nodiscard]] bool supportsBatching() const { return dynamicBatch; }
+
+    [[nodiscard]] const InferenceOptions& getOptions() const { return options; }
 
     [[nodiscard]] size_t getOutputDims() const { return outputShape.size(); }
 

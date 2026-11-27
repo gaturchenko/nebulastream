@@ -18,6 +18,7 @@
 #include <filesystem>
 
 #include <OpenVINO/OpenVinoImporter.hpp>
+#include <InferenceOptions.hpp>
 #include <Model.hpp>
 #include <ModelAccess.hpp>
 
@@ -42,11 +43,12 @@ std::expected<ImportedModel, ImportError> importModel(const std::filesystem::pat
     return sharedImporter().importModel(modelPath);
 }
 
-std::expected<CompiledModel, CompileError> compileModel(const ImportedModel& imported)
+std::expected<CompiledModel, CompileError> compileModel(const ImportedModel& imported, const InferenceOptions& options)
 {
     /// OpenVINO consumes the IR produced at import time as-is; there is no separate
     /// ahead-of-time compilation step, so the payload just moves to the compiled stage.
-    return detail::ModelAccess::compileFrom(imported);
+    /// The options are applied when each worker thread compiles the model for the CPU.
+    return detail::ModelAccess::compileFrom(imported, options);
 }
 
 }

@@ -1,0 +1,49 @@
+# name: inference/InferModelQuantized.test
+# description: ML model inference with int8 QDQ-quantized ONNX models (f32 inputs and outputs, int8 kernels inside)
+# groups: [Inference]
+
+# iris_qdq.onnx and mnist_qdq.onnx are iris.onnx and mnist.onnx after static
+# int8 post-training quantization (scripts/inference/quantize_test_models.py).
+# ovc turns their QuantizeLinear/DequantizeLinear pairs into FakeQuantize, and
+# OpenVINO runs the MatMuls as u8 FullyConnected layers. The tensors the model
+# reads and writes are still f32, so the models register like their originals.
+
+CREATE LOGICAL SOURCE stream(p1 FLOAT32 NOT NULL, p2 FLOAT32 NOT NULL, p3 FLOAT32 NOT NULL, p4 FLOAT32 NOT NULL);
+CREATE PHYSICAL SOURCE FOR stream TYPE File;
+ATTACH INLINE
+6.1,3.5,1.4,0.2
+4.9,3.0,1.4,0.2
+4.7,3.2,1.3,0.2
+
+CREATE MODEL iris_qdq ('model/iris_qdq.onnx')
+INPUT (p1 FLOAT32, p2 FLOAT32, p3 FLOAT32, p4 FLOAT32)
+OUTPUT (setosa FLOAT32, versicolor FLOAT32, virginica FLOAT32);
+
+CREATE SINK result(p1 FLOAT32 NOT NULL, p2 FLOAT32 NOT NULL, p3 FLOAT32 NOT NULL, p4 FLOAT32 NOT NULL, setosa FLOAT32 NOT NULL, versicolor FLOAT32 NOT NULL, virginica FLOAT32 NOT NULL) TYPE File;
+
+# The softmax output is quantized to uint8 as well, so every probability is a
+# multiple of 1/255. The f32 model (InferModel.test) gives
+# 0.946717,0.051443,0.00184 / 0.888224,0.103913,0.007863 / 0.898816,0.094172,0.007012.
+SELECT * FROM MODEL_INFERENCE(iris_qdq, stream)
+INTO result;
+----
+6.1,3.5,1.4,0.2,0.945098,0.05098,0
+4.9,3.0,1.4,0.2,0.894118,0.101961,0.007843
+4.7,3.2,1.3,0.2,0.901961,0.090196,0.007843
+
+CREATE LOGICAL SOURCE images(pixels VARSIZED NOT NULL);
+CREATE PHYSICAL SOURCE FOR images TYPE File;
+ATTACH FILE small/inference/mnist_seven_pixels.csv
+
+CREATE MODEL mnist_qdq ('model/mnist_qdq.onnx')
+INPUT (pixels VARSIZED)
+OUTPUT (c0 FLOAT32, c1 FLOAT32, c2 FLOAT32, c3 FLOAT32, c4 FLOAT32, c5 FLOAT32, c6 FLOAT32, c7 FLOAT32, c8 FLOAT32, c9 FLOAT32);
+
+CREATE SINK digits(C0 FLOAT32 NOT NULL, C1 FLOAT32 NOT NULL, C2 FLOAT32 NOT NULL, C3 FLOAT32 NOT NULL, C4 FLOAT32 NOT NULL, C5 FLOAT32 NOT NULL, C6 FLOAT32 NOT NULL, C7 FLOAT32 NOT NULL, C8 FLOAT32 NOT NULL, C9 FLOAT32 NOT NULL) TYPE File;
+
+# Like the f32 model (InferModelMNIST.test), the quantized one classifies the image as a seven.
+SELECT c0, c1, c2, c3, c4, c5, c6, c7, c8, c9
+FROM MODEL_INFERENCE(mnist_qdq, (SELECT FROM_BASE64(pixels) AS pixels FROM images))
+INTO digits;
+----
+0,0,0,0,0,0,0,1,0,0

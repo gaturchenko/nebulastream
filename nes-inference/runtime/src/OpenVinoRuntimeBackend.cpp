@@ -16,6 +16,7 @@
 
 #include <Util/Logger/Logger.hpp>
 #include <ErrorHandling.hpp>
+#include <InferenceOptions.hpp>
 #include <Model.hpp>
 #include <RuntimeBackend.hpp>
 
@@ -24,11 +25,15 @@
 #include <cstdint>
 #include <cstring>
 #include <ios>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <openvino/core/model.hpp>
 #include <openvino/core/shape.hpp>
 #include <openvino/core/type/element_type.hpp>
@@ -42,6 +47,62 @@ namespace NES
 
 namespace
 {
+/// How many layers of each type the CPU plugin runs at each precision, as `FullyConnected:u8=3, Softmax:f32=1`.
+/// Shows whether a quantized model really runs int8 kernels: its quantized layers report `u8` or `i8`,
+/// whereas a model whose FakeQuantize ops were decomposed back to f32 reports `f32` throughout.
+std::string layerPrecisions(const ov::CompiledModel& compiledModel)
+{
+    /// Keys of the execution graph's runtime info, from OpenVINO's dev API (`ov::exec_model_info`), which is not installed.
+    constexpr auto layerTypeKey = "layerType";
+    constexpr auto runtimePrecisionKey = "runtimePrecision";
+    std::map<std::pair<std::string, std::string>, size_t> counts;
+    for (const auto& op : compiledModel.get_runtime_model()->get_ordered_ops())
+    {
+        const auto& info = op->get_rt_info();
+        const auto layerType = info.contains(layerTypeKey) ? info.at(layerTypeKey).as<std::string>() : op->get_type_name();
+        if (layerType == "Input" || layerType == "Output" || layerType == "Const")
+        {
+            continue;
+        }
+        const auto precision = info.contains(runtimePrecisionKey) ? info.at(runtimePrecisionKey).as<std::string>() : "?";
+        ++counts[{layerType, precision}];
+    }
+    std::vector<std::string> entries;
+    entries.reserve(counts.size());
+    for (const auto& [layer, count] : counts)
+    {
+        entries.push_back(fmt::format("{}:{}={}", layer.first, layer.second, count));
+    }
+    return fmt::format("{}", fmt::join(entries, ", "));
+}
+
+/// The OpenVINO compile properties for `options`. Pinning stays disabled, or OpenVINO pins every worker thread that runs an
+/// inference to the same core.
+ov::AnyMap compileProperties(const InferenceOptions& options)
+{
+    ov::AnyMap properties{
+        ov::hint::execution_mode(
+            options.executionMode == InferenceExecutionMode::PERFORMANCE ? ov::hint::ExecutionMode::PERFORMANCE
+                                                                         : ov::hint::ExecutionMode::ACCURACY),
+        ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+        ov::hint::enable_cpu_pinning(false)};
+    switch (options.precision)
+    {
+        case InferencePrecision::DEFAULT:
+            break;
+        case InferencePrecision::F32:
+            properties.emplace(ov::hint::inference_precision(ov::element::f32));
+            break;
+        case InferencePrecision::BF16:
+            properties.emplace(ov::hint::inference_precision(ov::element::bf16));
+            break;
+        case InferencePrecision::F16:
+            properties.emplace(ov::hint::inference_precision(ov::element::f16));
+            break;
+    }
+    return properties;
+}
+
 ov::Shape batchedInputShape(const CompiledModel& model, const size_t batchSize)
 {
     ov::Shape shape(model.getInputShape().begin(), model.getInputShape().end());
@@ -87,13 +148,8 @@ public:
     ov::CompiledModel compile(const CompiledModel& model, const size_t batchSize)
     {
         const std::scoped_lock lock(mutex);
-        /// Without pinning disabled, OpenVINO pins every worker thread that runs an inference to the same core.
-        return core.compile_model(
-            getOrRead(model, batchSize),
-            "CPU",
-            ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY),
-            ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
-            ov::hint::enable_cpu_pinning(false));
+        /// The options only take effect here, so the cache of read models below does not depend on them.
+        return core.compile_model(getOrRead(model, batchSize), "CPU", compileProperties(model.getOptions()));
     }
 
 private:
@@ -159,6 +215,13 @@ private:
 RuntimeMetadata OpenVinoRuntimeBackend::setup(const CompiledModel& model, const size_t batchSize)
 {
     compiledModel = OpenVinoRuntime::instance().compile(model, batchSize);
+    NES_DEBUG(
+        "Compiled model {} with batch size {}, execution mode {}, inference precision {}, layer precisions: {}",
+        model.getFunctionName(),
+        batchSize,
+        compiledModel.get_property(ov::hint::execution_mode.name()).as<std::string>(),
+        compiledModel.get_property(ov::hint::inference_precision.name()).as<std::string>(),
+        layerPrecisions(compiledModel));
 
     inferRequest = compiledModel.create_infer_request();
     inputElementType = compiledModel.input(0).get_element_type();

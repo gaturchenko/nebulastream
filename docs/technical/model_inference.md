@@ -249,6 +249,12 @@ The optimizer rule picks one of two strategies:
   quantized models, fp16, etc. are rejected at registration time.
   Conversion runs with `--compress_to_fp16=False` so weights are kept at
   full precision.
+- Quantization inside the graph is supported. A QDQ model (static int8
+  post-training quantization with onnxruntime or NNCF, inputs and outputs
+  still f32) registers like any f32 model. This
+  holds under `ExecutionMode::ACCURACY`, which only pins *floating-point*
+  precision. On ARM the CPU plugin supports int8 only
+  partly, so FakeQuantize may fall back to f32 there.
 - A single tensor input and a single tensor output. Multi-input or
   multi-output graphs are rejected.
 - A dynamic dimension is resolved to an extent of 1 and logged as a warning.
@@ -270,7 +276,8 @@ The optimizer rule picks one of two strategies:
 | Setting                                | Implication                                                                                                                          |
 |----------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------|
 | device `CPU`                           | No GPU/NPU targets. The vcpkg OpenVINO port is built with the `cpu` and `ir` features only.                                           |
-| `ExecutionMode::ACCURACY`              | OpenVINO will not trade numerical accuracy for speed (no implicit bf16/fp16 downcasting on capable CPUs).                             |
+| `ExecutionMode::ACCURACY` (default)    | OpenVINO will not trade numerical accuracy for speed: no implicit bf16/fp16 downcasting on capable CPUs and no dynamic quantization. Static int8 quantization in the model still runs on int8 kernels. Set `optimizer.inference_execution_mode=PERFORMANCE` to let the CPU plugin pick bf16 (AVX512-BF16/AMX) or f16 (ARM) and quantize FullyConnected layers dynamically. |
+| `inference_precision` unset (default)  | `optimizer.inference_precision=F32\|BF16\|F16` pins the floating-point precision and overrides the one the execution mode picks. BF16/F16 fall back to f32 on CPUs without hardware support. `DecideInferenceExecutionRule` attaches both settings to each InferModel operator as an `InferenceExecutionTrait`, which lowering passes to `compileModel`. |
 | `PerformanceMode::LATENCY`             | Optimizes single-request latency rather than throughput; combined with one `InferRequest` per worker thread, NES owns the parallelism. |
 | shared `ov::Core` behind a mutex       | Model loading is serialized across worker threads, and compiled models are cached so each distinct model is compiled once per process. Only setup is affected — `infer()` runs unsynchronized. |
 

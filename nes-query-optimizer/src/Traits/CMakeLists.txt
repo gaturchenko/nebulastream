@@ -15,6 +15,7 @@ add_source_files(nes-query-optimizer
         TraitSet.cpp
         JoinImplementationTypeTrait.cpp
         InferenceBatchingTrait.cpp
+        InferenceExecutionTrait.cpp
         MemoryLayoutTypeTrait.cpp
         OutputOriginIdsTrait.cpp
         FieldMappingTrait.cpp
@@ -23,6 +24,7 @@ add_source_files(nes-query-optimizer
 
 add_unreflection_entry(Trait JoinImplementationType)
 add_unreflection_entry(Trait InferenceBatching)
+add_unreflection_entry(Trait InferenceExecution)
 add_unreflection_entry(Trait MemoryLayoutType)
 add_unreflection_entry(Trait OutputOriginIds)
 add_unreflection_entry(Trait Placement)

@@ -26,6 +26,7 @@
 #include <Schema/SchemaFwd.hpp>
 #include <Util/Variant.hpp>
 #include <ErrorHandling.hpp>
+#include <InferenceOptions.hpp>
 #include <QueryOptimizerNetworkConfiguration.hpp>
 
 namespace NES
@@ -74,6 +75,48 @@ const ConfigField<uint64_t> INFERENCE_BATCH_SIZE{
                 });
     },
     uint64_t{1}};
+
+const ConfigField<InferenceExecutionMode> INFERENCE_EXECUTION_MODE{
+    Identifier::parse("inference_execution_mode"),
+    "Inference Execution Mode [ACCURACY|PERFORMANCE]. PERFORMANCE lets the backend compute in a lower floating-point "
+    "precision and quantize dynamically. Static int8 quantization in a model runs on int8 kernels in both modes.",
+    [](const ConfigLiteral& literal)
+    {
+        return tryGetOr<std::string>(literal, expectedType<std::string>())
+            .and_then(
+                [](std::string value) -> std::expected<InferenceExecutionMode, Exception>
+                {
+                    if (const auto parsed = EnumWrapper{value}.asEnum<InferenceExecutionMode>())
+                    {
+                        return *parsed;
+                    }
+                    return std::unexpected{
+                        InvalidConfigParameter("Invalid inference execution mode, must be ACCURACY or PERFORMANCE: {}", value)};
+                });
+    },
+    InferenceExecutionMode::ACCURACY,
+    "ACCURACY"};
+
+const ConfigField<InferencePrecision> INFERENCE_PRECISION{
+    Identifier::parse("inference_precision"),
+    "Inference Precision [DEFAULT|F32|BF16|F16]. Overrides the floating-point precision the execution mode picks. "
+    "BF16 and F16 fall back to F32 on CPUs without hardware support.",
+    [](const ConfigLiteral& literal)
+    {
+        return tryGetOr<std::string>(literal, expectedType<std::string>())
+            .and_then(
+                [](std::string value) -> std::expected<InferencePrecision, Exception>
+                {
+                    if (const auto parsed = EnumWrapper{value}.asEnum<InferencePrecision>())
+                    {
+                        return *parsed;
+                    }
+                    return std::unexpected{
+                        InvalidConfigParameter("Invalid inference precision, must be DEFAULT, F32, BF16 or F16: {}", value)};
+                });
+    },
+    InferencePrecision::DEFAULT,
+    "DEFAULT"};
 /// NOLINTEND(bugprone-throwing-static-initialization)
 
 }
@@ -81,12 +124,21 @@ const ConfigField<uint64_t> INFERENCE_BATCH_SIZE{
 Schema<QualifiedErasedConfigField, Ordered> QueryOptimizerConfiguration::getConfigSchema()
 {
     return createConfigSchema(
-        Identifier::parse("optimizer"), JOIN_STRATEGY, INFERENCE_BATCH_SIZE, QueryOptimizerNetworkConfiguration::getConfigSchema());
+        Identifier::parse("optimizer"),
+        JOIN_STRATEGY,
+        INFERENCE_BATCH_SIZE,
+        INFERENCE_EXECUTION_MODE,
+        INFERENCE_PRECISION,
+        QueryOptimizerNetworkConfiguration::getConfigSchema());
 }
 
 QueryOptimizerConfiguration QueryOptimizerConfiguration::fromConfig(const InstantiatedConfig& config)
 {
-    return {config.get(JOIN_STRATEGY), QueryOptimizerNetworkConfiguration::fromConfig(config), config.get(INFERENCE_BATCH_SIZE)};
+    return {
+        config.get(JOIN_STRATEGY),
+        QueryOptimizerNetworkConfiguration::fromConfig(config),
+        config.get(INFERENCE_BATCH_SIZE),
+        InferenceOptions{.executionMode = config.get(INFERENCE_EXECUTION_MODE), .precision = config.get(INFERENCE_PRECISION)}};
 }
 
 }
