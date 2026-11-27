@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include <InferenceOptions.hpp>
 #include <Model.hpp>
 
 namespace NES::detail
@@ -34,7 +35,12 @@ struct ModelAccess
         return ImportedModel{std::move(model), std::move(fnName), std::move(inShape), std::move(outShape), dynamicBatch};
     }
 
-    static CompiledModel compileFrom(ImportedModel imported) { return CompiledModel{std::move(imported)}; }
+    static CompiledModel compileFrom(ImportedModel imported, const InferenceOptions& options)
+    {
+        CompiledModel compiled{std::move(imported)};
+        compiled.options = options;
+        return compiled;
+    }
 };
 
 }
