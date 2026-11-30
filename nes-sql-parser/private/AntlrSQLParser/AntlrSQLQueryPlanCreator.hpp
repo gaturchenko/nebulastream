@@ -79,6 +79,8 @@ public:
 
     void enterModelInferenceRelation(AntlrSQLParser::ModelInferenceRelationContext* context) override;
     void exitModelInferenceRelation(AntlrSQLParser::ModelInferenceRelationContext* context) override;
+    void enterUnnestRelation(AntlrSQLParser::UnnestRelationContext* context) override;
+    void exitUnnestRelation(AntlrSQLParser::UnnestRelationContext* context) override;
 
     /// enter or exit functions (no pairs)
     void enterSinkClause(AntlrSQLParser::SinkClauseContext* context) override;

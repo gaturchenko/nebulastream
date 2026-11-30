@@ -23,6 +23,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -741,7 +742,7 @@ void AntlrSQLQueryPlanCreator::enterIdentifier(AntlrSQLParser::IdentifierContext
         helpers.top().functionBuilder.emplace_back(UnboundFieldAccessLogicalFunction(bindIdentifier(context)));
     }
     else if (
-        helpers.top().isFrom and not helpers.top().isJoinRelation and not helpers.top().isModelInference
+        helpers.top().isFrom and not helpers.top().isJoinRelation and not helpers.top().isModelInference and not helpers.top().isUnnest
         and AntlrSQLParser::RuleErrorCapturingIdentifier == parentRuleIndex)
     {
         /// get main source name
@@ -1523,6 +1524,35 @@ void AntlrSQLQueryPlanCreator::enterModelInferenceRelation(AntlrSQLParser::Model
 
 namespace
 {
+LogicalPlan buildUnnestPlan(AntlrSQLParser::UnnestSourceContext* ctx, std::vector<LogicalPlan>& queryPlans);
+
+/// The plan of a stream named as a table function's input.
+LogicalPlan streamPlan(AntlrSQLParser::MultipartIdentifierContext* streamName)
+{
+    std::string name;
+    for (auto* part : streamName->parts)
+    {
+        if (!name.empty())
+        {
+            name += "$";
+        }
+        name += fmt::format("{}", bindIdentifier(part->identifier()));
+    }
+    return LogicalPlanBuilder::createLogicalPlan(bindIdentifier(std::move(name)));
+}
+
+/// The plan of a table function's subquery input.
+LogicalPlan subqueryPlan(std::vector<LogicalPlan>& queryPlans, std::string_view function)
+{
+    if (queryPlans.empty())
+    {
+        throw InvalidQuerySyntax("{} subquery plan not found", function);
+    }
+    auto plan = std::move(queryPlans.back());
+    queryPlans.pop_back();
+    return plan;
+}
+
 /// Recursively build a LogicalPlan from a modelInferenceSource context.
 /// For subquery inputs, the inner query plan is already on the queryPlans vector (processed by the listener).
 LogicalPlan buildModelInferencePlan(AntlrSQLParser::ModelInferenceSourceContext* ctx, std::vector<LogicalPlan>& queryPlans)
@@ -1534,37 +1564,70 @@ LogicalPlan buildModelInferencePlan(AntlrSQLParser::ModelInferenceSourceContext*
     {
         if (auto* streamName = dynamic_cast<AntlrSQLParser::ModelInferenceStreamNameContext*>(input))
         {
-            std::string name;
-            for (auto* part : streamName->multipartIdentifier()->parts)
-            {
-                if (!name.empty())
-                {
-                    name += "$";
-                }
-                name += fmt::format("{}", bindIdentifier(part->identifier()));
-            }
-            return LogicalPlanBuilder::createLogicalPlan(bindIdentifier(std::move(name)));
+            return streamPlan(streamName->multipartIdentifier());
         }
         if (auto* nested = dynamic_cast<AntlrSQLParser::ModelInferenceNestedContext*>(input))
         {
             return buildModelInferencePlan(nested->modelInferenceSource(), queryPlans);
         }
+        if (auto* unnest = dynamic_cast<AntlrSQLParser::ModelInferenceUnnestContext*>(input))
+        {
+            return buildUnnestPlan(unnest->unnestSource(), queryPlans);
+        }
         if (dynamic_cast<AntlrSQLParser::ModelInferenceSubqueryContext*>(input))
         {
-            /// The subquery has already been processed by the listener; its plan is on the queryPlans vector.
-            if (queryPlans.empty())
-            {
-                throw InvalidQuerySyntax("MODEL_INFERENCE subquery plan not found");
-            }
-            auto plan = std::move(queryPlans.back());
-            queryPlans.pop_back();
-            return plan;
+            return subqueryPlan(queryPlans, "MODEL_INFERENCE");
         }
         throw InvalidQuerySyntax("MODEL_INFERENCE: unrecognized input type");
     }();
 
     return LogicalPlanBuilder::addInferModel(std::move(modelName), childPlan);
 }
+
+/// Recursively build a LogicalPlan from an unnestSource context, like buildModelInferencePlan.
+LogicalPlan buildUnnestPlan(AntlrSQLParser::UnnestSourceContext* ctx, std::vector<LogicalPlan>& queryPlans)
+{
+    auto unnestedField = bindIdentifier(ctx->unnestedField);
+    auto rowSchema = bindSchema(ctx->schemaDefinition());
+
+    auto* input = ctx->unnestInput();
+    const LogicalPlan childPlan = [&]() -> LogicalPlan
+    {
+        if (auto* streamName = dynamic_cast<AntlrSQLParser::UnnestStreamNameContext*>(input))
+        {
+            return streamPlan(streamName->multipartIdentifier());
+        }
+        if (auto* inference = dynamic_cast<AntlrSQLParser::UnnestModelInferenceContext*>(input))
+        {
+            return buildModelInferencePlan(inference->modelInferenceSource(), queryPlans);
+        }
+        if (auto* nested = dynamic_cast<AntlrSQLParser::UnnestNestedContext*>(input))
+        {
+            return buildUnnestPlan(nested->unnestSource(), queryPlans);
+        }
+        if (dynamic_cast<AntlrSQLParser::UnnestSubqueryContext*>(input))
+        {
+            return subqueryPlan(queryPlans, "UNNEST");
+        }
+        throw InvalidQuerySyntax("UNNEST: unrecognized input type");
+    }();
+
+    return LogicalPlanBuilder::addUnnest(std::move(unnestedField), std::move(rowSchema), childPlan);
+}
+}
+
+void AntlrSQLQueryPlanCreator::enterUnnestRelation(AntlrSQLParser::UnnestRelationContext* context)
+{
+    helpers.top().isUnnest = true;
+    AntlrSQLBaseListener::enterUnnestRelation(context);
+}
+
+void AntlrSQLQueryPlanCreator::exitUnnestRelation(AntlrSQLParser::UnnestRelationContext* context)
+{
+    auto plan = buildUnnestPlan(context->unnestSource(), helpers.top().queryPlans);
+    helpers.top().queryPlans.push_back(std::move(plan));
+    helpers.top().isUnnest = false;
+    AntlrSQLBaseListener::exitUnnestRelation(context);
 }
 
 void AntlrSQLQueryPlanCreator::exitModelInferenceRelation(AntlrSQLParser::ModelInferenceRelationContext* context)

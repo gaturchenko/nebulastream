@@ -122,6 +122,8 @@ public:
 
     /// Flag set while parsing a MODEL_INFERENCE TVF source to suppress identifier capture as FROM source
     bool isModelInference = false;
+    /// Flag set while parsing an UNNEST table function, for the same reason as isModelInference
+    bool isUnnest = false;
 
     [[nodiscard]] std::vector<LogicalFunction>& getWhereClauses();
     [[nodiscard]] std::vector<LogicalFunction>& getHavingClauses();
