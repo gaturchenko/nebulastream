@@ -41,6 +41,7 @@
 #include <Operators/Sources/AnonymousSourceLogicalOperator.hpp>
 #include <Operators/Sources/SourceNameLogicalOperator.hpp>
 #include <Operators/UnionLogicalOperator.hpp>
+#include <Operators/UnnestLogicalOperator.hpp>
 #include <Operators/Windows/Aggregations/WindowAggregationLogicalFunction.hpp>
 #include <Operators/Windows/JoinLogicalOperator.hpp>
 #include <Operators/Windows/WindowedAggregationLogicalOperator.hpp>
@@ -162,6 +163,13 @@ LogicalPlan LogicalPlanBuilder::addInferModel(Identifier modelName, const Logica
 {
     NES_TRACE("LogicalPlanBuilder: add infer model operator to query plan for model {}", modelName);
     return promoteOperatorToRoot(childPlan, TypedLogicalOperator<InferModelNameLogicalOperator>{modelName.asCanonicalString()});
+}
+
+LogicalPlan
+LogicalPlanBuilder::addUnnest(Identifier unnestedField, Schema<UnqualifiedUnboundField, Ordered> rowSchema, const LogicalPlan& childPlan)
+{
+    NES_TRACE("LogicalPlanBuilder: add unnest operator to query plan for field {}", unnestedField);
+    return promoteOperatorToRoot(childPlan, TypedLogicalOperator<UnnestLogicalOperator>{std::move(unnestedField), std::move(rowSchema)});
 }
 
 LogicalPlan LogicalPlanBuilder::addSink(Identifier sinkName, const LogicalPlan& queryPlan)

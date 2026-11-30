@@ -97,6 +97,11 @@ public:
 
     static LogicalPlan addInferModel(Identifier modelName, const LogicalPlan& childPlan);
 
+    /// Adds an UNNEST table function that emits one record per row of the packed VARSIZED field `unnestedField`
+    /// (see UnnestLogicalOperator).
+    static LogicalPlan
+    addUnnest(Identifier unnestedField, Schema<UnqualifiedUnboundField, Ordered> rowSchema, const LogicalPlan& childPlan);
+
     static LogicalPlan addSink(Identifier sinkName, const LogicalPlan& queryPlan);
     static LogicalPlan addAnonymousSink(
         Identifier type,

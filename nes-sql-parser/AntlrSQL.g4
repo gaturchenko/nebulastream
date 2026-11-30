@@ -168,6 +168,7 @@ relationPrimary
     | inlineTable                             #inlineTableDefault2
     | anonymousSource                         #anonymousDefinedSource
     | modelInferenceSource                    #modelInferenceRelation
+    | unnestSource                            #unnestRelation
     ;
 
 modelInferenceSource
@@ -178,6 +179,19 @@ modelInferenceInput
     : multipartIdentifier                     #modelInferenceStreamName
     | '(' query ')'                           #modelInferenceSubquery
     | modelInferenceSource                    #modelInferenceNested
+    | unnestSource                            #modelInferenceUnnest
+    ;
+
+/// UNNEST(field, (rowField TYPE, ...), input): one record per row of the packed VARSIZED `field` of `input`.
+unnestSource
+    : UNNEST '(' unnestedField=identifier ',' schemaDefinition ',' unnestInput ')'
+    ;
+
+unnestInput
+    : multipartIdentifier                     #unnestStreamName
+    | '(' query ')'                           #unnestSubquery
+    | modelInferenceSource                    #unnestModelInference
+    | unnestSource                            #unnestNested
     ;
 
 anonymousSource
@@ -556,6 +570,7 @@ EXPLAIN: 'EXPLAIN' | 'explain';
 MODEL: 'MODEL';
 MODELS: 'MODELS';
 MODEL_INFERENCE: 'MODEL_INFERENCE';
+UNNEST: 'UNNEST' | 'unnest';
 INPUT: 'INPUT';
 OUTPUT: 'OUTPUT';
 
