@@ -1,0 +1,73 @@
+# name: operator/unnest/Unnest.test
+# description: UNNEST emits one record per row of a packed VARSIZED field: fixed-size row fields at unaligned offsets,
+#              empty arrays, trailing bytes that do not fill a row, the table function inputs, and schema errors.
+# groups: [Unnest]
+
+# payload: base64 of rows (a INT32, b FLOAT32, c UINT8, d INT64), 17 bytes each, little-endian, no padding.
+# id 1: two rows; id 2: five bytes, i.e. no complete row; id 3: three rows followed by three stray bytes.
+CREATE LOGICAL SOURCE arrays(id UINT64 NOT NULL, payload VARSIZED NOT NULL);
+CREATE PHYSICAL SOURCE FOR arrays TYPE File;
+ATTACH INLINE
+1,CgAAAAAAwD8H/f////////8UAAAAAAAgQP/LBPtxHwEAAA==
+2,AQIDBAU=
+3,HgAAAAAAgL4AKgAAAAAAAAAoAAAAAADIQgEAAAAAAAAAADIAAAAAAHBAgP//////////CQkJ
+
+CREATE LOGICAL SOURCE words(id UINT64 NOT NULL, word VARSIZED NOT NULL);
+CREATE PHYSICAL SOURCE FOR words TYPE File;
+ATTACH INLINE
+1,ab
+2,xyz
+
+CREATE SINK rowSink(id UINT64 NOT NULL, a INT32 NOT NULL, b FLOAT32 NOT NULL, c UINT8 NOT NULL, d INT64 NOT NULL) TYPE File;
+CREATE SINK byteSink(id UINT64 NOT NULL, ch UINT8 NOT NULL) TYPE File;
+CREATE SINK derivedSink(id UINT64 NOT NULL, a INT32 NOT NULL, twice FLOAT32 NOT NULL) TYPE File;
+
+# Every row of every record, in order; record 2 yields nothing, record 3's stray bytes are ignored.
+SELECT id, a, b, c, d
+FROM UNNEST(packed, (a INT32, b FLOAT32, c UINT8, d INT64), (SELECT id, FROM_BASE64(payload) AS packed FROM arrays))
+INTO rowSink;
+----
+1,10,1.500000,7,-3
+1,20,2.500000,255,1234567890123
+3,30,-0.250000,0,42
+3,40,100.000000,1,0
+3,50,3.750000,128,-1
+
+# A stream name as input: the characters of a text field, one byte per row. The other fields are passed through.
+SELECT id, ch FROM UNNEST(word, (ch UINT8), words) INTO byteSink;
+----
+1,97
+1,98
+2,120
+2,121
+2,122
+
+# Filters and maps apply to each emitted row.
+SELECT id, a, b * FLOAT32(2) AS twice
+FROM UNNEST(packed, (a INT32, b FLOAT32, c UINT8, d INT64), (SELECT id, FROM_BASE64(payload) AS packed FROM arrays))
+WHERE b > FLOAT32(2)
+INTO derivedSink;
+----
+1,20,5.000000
+3,40,200.000000
+3,50,7.500000
+
+# The unnested field must exist ...
+SELECT id, ch FROM UNNEST(missing, (ch UINT8), words) INTO byteSink;
+----
+ERROR CannotInferSchema
+
+# ... and be VARSIZED.
+SELECT id, ch FROM UNNEST(id, (ch UINT8), words) INTO byteSink;
+----
+ERROR CannotInferSchema
+
+# A row field must not shadow an input field.
+SELECT id, ch FROM UNNEST(word, (id UINT8), words) INTO byteSink;
+----
+ERROR CannotInferSchema
+
+# Row fields have a fixed size.
+SELECT id, ch FROM UNNEST(word, (ch VARSIZED), words) INTO byteSink;
+----
+ERROR CannotInferSchema
