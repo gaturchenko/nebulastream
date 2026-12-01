@@ -1,0 +1,8 @@
+{
+  "fps": 0.25,
+  "seed": 1,
+  "filter": {"classes": [2, 3, 5, 7], "conf": 0.25},
+  "phases": [
+    {"dist": "recorded", "camera": "bellevue_ne8th", "start_s": 100, "duration_s": 160}
+  ]
+}

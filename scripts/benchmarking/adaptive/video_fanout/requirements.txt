@@ -1,10 +1,11 @@
 # Packages imported by the scripts in this directory, at the versions they were run with (2026-12-01).
-numpy==1.26.0
+# frames.py also needs ffmpeg and ffprobe on PATH. CPU wheels of torch/torchvision suffice:
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+numpy==1.26.4
 onnx==1.20.1
 onnxruntime==1.26.0
-opencv-python-headless==4.11.0.86
-pyarrow==22.0.0
 torch==2.11.0
 torchvision==0.26.0
+# only for exporting the models (export_stage1.py, export_stage2.py)
 transformers==4.57.6
 ultralytics==8.4.36

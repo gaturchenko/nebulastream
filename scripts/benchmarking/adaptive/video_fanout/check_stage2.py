@@ -11,10 +11,16 @@ ONNX model in onnxruntime. Taking the boxes from the engine isolates stage 2 fro
 noise in stage 1. With several sink outputs (e.g. runs at different --batch-classify), it also checks that they
 hold the same rows.
 
+`regression` turns a sink output that `compare` accepted into the checked-in video_fanout_stage2.test: the same query
+with a sink of timestamp and label only, whose expected rows are that output's. Boxes and probabilities are left out,
+as they differ from onnxruntime by ~1e-4, more than systest's float tolerance; the labels equal onnxruntime.
+
 Usage:
   python check_stage2.py write OUT.test --frames STREAM.csv [--model model/deit_tiny_top1.onnx --classes 2 3 5 7 --conf 0.25
                                                            --batch-detect 1 --batch-classify 8]
   python check_stage2.py compare STREAM.csv MODEL.onnx SINK_OUTPUT.csv [MORE_SINK_OUTPUTS.csv ...] [--atol 1e-3]
+  python check_stage2.py regression OUT.test --frames STREAM.csv --rows SINK_OUTPUT.csv --about "40 frames, ..."
+                                    [--batch-detect 1 --batch-classify 4]
 STREAM.csv (fanout_generator.py --csv) and the models must be in systest's --data directory.
 """
 
@@ -22,6 +28,7 @@ import argparse
 import base64
 import csv
 import sys
+import textwrap
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +66,70 @@ FROM MODEL_INFERENCE(classify,
 INTO objects;
 ----
 """
+
+
+REGRESSION = """\
+# name: {name}
+# description: The baseline query of the adaptive inference optimizer, the two-stage video fan-out: YOLO26n detects objects
+#              in every frame, UNNEST turns its detections into one record per object, the fan-out filter keeps
+#              vehicles (car, motorcycle, bus, truck) at conf > 0.25, CROP_RESIZE cuts each box out of the frame at
+#              224x224, and DeiT-tiny classifies the crops (top-1 ImageNet label). Stage 1 runs {detect}, stage 2
+#              {classify}.
+{stream}
+#              The expected rows are timestamp and label only; the labels equal onnxruntime on the same crops
+#              (check_stage2.py compare), while boxes and probabilities differ from it by ~1e-4.
+#              Written by check_stage2.py regression.
+# groups: [Inference, Unnest, AdaptiveBaseline]
+
+CREATE LOGICAL SOURCE camera(timestamp UINT64 NOT NULL, frameBase64 VARSIZED NOT NULL);
+CREATE PHYSICAL SOURCE FOR camera TYPE File;
+ATTACH FILE {frames}
+
+CREATE MODEL detect ('model/yolo26n_top32.onnx')
+INPUT (frame VARSIZED)
+OUTPUT (detections VARSIZED){detect_options};
+
+CREATE MODEL classify ('{model}')
+INPUT (crop VARSIZED)
+OUTPUT (label FLOAT32, prob FLOAT32){classify_options};
+
+CREATE SINK objects(TIMESTAMP UINT64 NOT NULL, LABEL FLOAT32 NOT NULL) TYPE File;
+
+SELECT timestamp, label
+FROM MODEL_INFERENCE(classify,
+    (SELECT timestamp,
+            CROP_RESIZE(frame, UINT32(3), UINT32({height}), UINT32({width}), x1, y1, x2, y2, UINT32({size}), UINT32({size})) AS crop
+     FROM UNNEST(detections, (x1 FLOAT32, y1 FLOAT32, x2 FLOAT32, y2 FLOAT32, conf FLOAT32, cls FLOAT32),
+         MODEL_INFERENCE(detect, (SELECT timestamp, FROM_BASE64(frameBase64) AS frame FROM camera)))
+     WHERE conf > FLOAT32(0.25) AND (cls = FLOAT32(2) OR cls = FLOAT32(3) OR cls = FLOAT32(5) OR cls = FLOAT32(7))))
+INTO objects;
+----
+"""
+
+
+def batching(batch_size: int | None) -> str:
+    return "unbatched" if batch_size in (None, 1) else f"in batches of {batch_size}"
+
+
+def regression(args) -> None:
+    rows = sorted((t, label) for t, _, label, _ in read_rows(args.rows))
+    text = REGRESSION.format(
+        name=args.output.name,
+        detect=batching(args.batch_detect),
+        classify=batching(args.batch_classify),
+        frames=args.frames,
+        stream=textwrap.fill(f"The stream is {args.frames} in the fan-out data directory: {args.about}.", width=120,
+                             initial_indent="#              ", subsequent_indent="#              "),
+        model=args.model,
+        height=HEIGHT,
+        width=WIDTH,
+        size=SIZE,
+        detect_options=batch_option(args.batch_detect),
+        classify_options=batch_option(args.batch_classify),
+    )
+    text += "".join(f"{t},{label:.6f}\n" for t, label in rows)
+    args.output.write_text(text)
+    print(f"wrote {args.output}: {len(rows)} expected rows")
 
 
 def write(args) -> None:
@@ -154,16 +225,21 @@ def main() -> None:
     w.add_argument("--conf", type=float, default=0.25)
     w.add_argument("--batch-detect", type=int, help="INFERENCE.BATCH_SIZE of stage 1 (default: unbatched)")
     w.add_argument("--batch-classify", type=int, help="INFERENCE.BATCH_SIZE of stage 2 (default: unbatched)")
+    r = commands.add_parser("regression")
+    r.add_argument("output", type=Path)
+    r.add_argument("--frames", required=True, help="stream CSV, relative to systest's --data directory")
+    r.add_argument("--rows", type=Path, required=True, help="sink output that check_stage2.py compare accepted")
+    r.add_argument("--about", required=True, help="description of the stream for the test header")
+    r.add_argument("--model", default="model/deit_tiny_top1.onnx", help="relative to systest's --data directory")
+    r.add_argument("--batch-detect", type=int, default=1)
+    r.add_argument("--batch-classify", type=int, default=4)
     c = commands.add_parser("compare")
     c.add_argument("stream", type=Path)
     c.add_argument("model", type=Path)
     c.add_argument("actual", type=Path, nargs="+")
     c.add_argument("--atol", type=float, default=1e-3)
     args = parser.parse_args()
-    if args.command == "write":
-        write(args)
-    else:
-        compare(args)
+    {"write": write, "compare": compare, "regression": regression}[args.command](args)
 
 
 if __name__ == "__main__":

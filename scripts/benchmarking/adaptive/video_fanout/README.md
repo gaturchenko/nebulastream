@@ -10,26 +10,32 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
 
 | File | Purpose |
 |---|---|
-| `frames.py` | Shared preprocessing. A frame is center-cropped to 3:2 (cameras 4 and 5 are 1920x886), downscaled with INTER_AREA to 480x320, RGB CHW uint8. The model input is uint8/255 as f32, and the source field is base64 of those bytes. |
+| `frames.py` | Shared preprocessing. ffmpeg decodes the video and letterboxes each frame to 480x320: scaled with the area filter to fit (1280x720 -> 480x270), padded with gray 114 centered, RGB CHW uint8. The model input is uint8/255 as f32, and the source field is base64 of those bytes. |
 | `export_stage1.py` | YOLO26n -> `[N,3,320,480] -> [N,32,6]` (x1, y1, x2, y2, conf, cls; top 32 by confidence, NMS-free). The output shape is pinned, because NES resolves non-batch dynamic dimensions to 1. |
-| `build_pool.py` | Runs stage 1 (onnxruntime) once per frame and stores the frames (uint8) with the full model output. Byte-identical frames are skipped. |
+| `build_pool.py` | Runs stage 1 (onnxruntime) once per frame of a video range and stores the frames (uint8) with the full model output and their video position. |
 | `fanout_generator.py` | Schedule -> frame sequence. Each slot gets a target fan-out and a real pool frame with exactly that count. Writes a log, a CSV, or serves paced TCP to a NES TCP source. |
 | `schedules/example.json` | One phase of each kind. |
+| `schedules/test_stream.json` | The stream of `video_fanout_stage2.test`: 40 recorded frames, one every 4 s from video second 100. |
 | `gen_stage1_test.py` | Writes a systest: stage 1 in NES, then UNNEST, then the fan-out filter, with the pool's onnxruntime detections as the expected rows. |
 | `compare_stage1.py` | Compares that query's sink output with the expected rows within a tolerance: the same fan-out per frame, rows within `--atol`. systest's exact comparison flags ~1e-5 OpenVINO/onnxruntime noise. |
 | `check_crops.py` | `write` emits a stage 1 + UNNEST + CROP_RESIZE systest (no expected rows); `compare` checks its sink output against torchvision `roi_align(aligned=True, sampling_ratio=1)` on the same frames and boxes. |
 | `export_stage2.py` | Exports stage 2: DeiT (tiny/small, from the local HF cache) with the ImageNet normalisation inside, `[N,3,224,224] -> [N,2]` (top-1 ImageNet class, softmax probability). |
-| `check_stage2.py` | `write` emits the full two-stage query (no expected rows); `compare` recomputes stage 2 per output row in onnxruntime from the engine's boxes, and checks that several runs (e.g. batch sizes) hold the same rows. |
-| `video_fanout_stage2.test` | The query as a systest with expected rows: stage 1 unbatched, DeiT-tiny in batches of 4, on the 40-frame stream `stage1_check.csv`. |
+| `check_stage2.py` | `write` emits the full two-stage query (no expected rows); `compare` recomputes stage 2 per output row in onnxruntime from the engine's boxes, and checks that several runs (e.g. batch sizes) hold the same rows; `regression` writes `video_fanout_stage2.test` from an output `compare` accepted. |
+| `video_fanout_stage2.test` | The query as a systest with expected rows: stage 1 unbatched, DeiT-tiny in batches of 4, on the 40-frame Bellevue stream `test_stream.csv` (fan-out 0 to 14, 147 vehicles). |
 | `requirements.txt` | Python packages of the scripts. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
 
 ## Data and environment
 
-- **`~/data/adaptive-baseline/`** (210 MB) is the systest `--data` directory of `video_fanout_stage2.test`:
-  `model/` (`yolo26n_top32.onnx`, `deit_tiny_top1.onnx`, `deit_small_top1.onnx`), the 40-frame Waymo stream
-  `stage1_check.csv` with its schedule and generator log, and `sweep/` with the sweep results.
-- **Python:** `requirements.txt` lists the packages the scripts import, at the versions they were run with.
+- **Video:** the City of Bellevue traffic videos (https://github.com/City-of-Bellevue/TrafficVideoDataset). The
+  first one is `Bellevue_Bellevue_NE8th__2017-09-11_07-08-31.mp4`: the NE 8th intersection from above, H.264
+  1280x720, 30 FPS, 1 h (107,975 frames), with a timestamp burnt into the bottom rows.
+- **`~/data/adaptive-baseline/`** is the systest `--data` directory and holds the video, `model/`
+  (`yolo26n_top32.onnx`, `deit_tiny_top1.onnx`, `deit_small_top1.onnx`), `pool/` (see "The pool"), the test stream
+  `test_stream.csv` (94 MB) with its generator log, and `sweep/` with the Waymo sweep results.
+- **Python:** `requirements.txt` lists the packages the scripts import, at the versions they were run with
+  (CPU wheels of torch and torchvision suffice: `--index-url https://download.pytorch.org/whl/cpu`).
+  `frames.py` needs `ffmpeg` and `ffprobe` on PATH.
   `export_stage1.py` takes the YOLO26n weights (`--weights`, ultralytics downloads `yolo26n.pt` if missing);
   `export_stage2.py` reads DeiT from the local Hugging Face cache.
 - **ovc:** the docker image ships ovc 2025.3, the version `CREATE MODEL` requires; no host venv is needed for systest.
@@ -100,7 +106,9 @@ FROM MODEL_INFERENCE(classify,
   sink holds timestamp and label only: the labels equal onnxruntime on every crop, while boxes and probabilities differ
   from it by ~1e-4, more than systest's float tolerance. The expected rows are the engine's, after `check_stage2.py
   compare` confirmed them against onnxruntime. Run it from the repository root, with the fan-out data directory as
-  `--data` (the systest binary resolves `stage1_check.csv` and the models there):
+  `--data` (the systest binary resolves `test_stream.csv` and the models there). To rebuild it, e.g. for another
+  stream: generate the stream, run `check_stage2.py write` and `compare` on it, then `check_stage2.py regression`
+  with the accepted sink output:
 
   ```
   D=~/data/adaptive-baseline
@@ -111,6 +119,7 @@ FROM MODEL_INFERENCE(classify,
 
 ## Stage-2 cost sweep
 
+The results below were measured on the Waymo pool, before the switch to Bellevue; the sweep has not been rerun yet.
 `prepare` generates the streams from a frame pool (see "The pool"); `run` and `summarize` only need the data
 directory. The results below are kept in `~/data/adaptive-baseline/sweep/` (`results.csv`, the per-k
 `BenchmarkResults_k*.json`, schedules and generator logs; the streams were not kept).
@@ -167,12 +176,15 @@ CROP_RESIZE):
    {"duration_s": 20, "dist": "poisson", "mean": 3},
    {"duration_s": 30, "dist": "poisson", "mean": {"ramp": [1, 10]}},
    {"duration_s": 40, "dist": "poisson", "mean": {"sin": {"mean": 5, "amplitude": 4, "period_s": 20}}},
-   {"dist": "recorded", "camera": "camera_1"}]}
+   {"dist": "recorded", "camera": "bellevue_ne8th", "start_s": 0, "duration_s": 60}]}
 ```
 
 - **Distributions:** `const` (a fractional k is rounded stochastically), `poisson`, `uniform`,
   `bimodal`. Any parameter can be a number, a `ramp` or a `sin`.
-- **`recorded`:** replays a camera's real frame order, which is the real fan-out trace.
+- **`recorded`:** replays a camera's real frame order, which is the real fan-out trace, from video second
+  `start_s` for `duration_s`. At a schedule `fps` below the video's 30, it takes every round(30 / fps)-th frame, so
+  the replay keeps real time (a 30 FPS replay needs about two worker threads for stage 1 alone, at ~55 ms per frame
+  on one core).
 - **Clamping:** a target the pool cannot meet is clamped to the nearest available count, and the
   summary reports it.
 - **Repeats:** within a count, frames are drawn in a shuffled cycle, so a frame repeats only once
@@ -185,22 +197,37 @@ python -I fanout_generator.py $P schedules/example.json --log run.log.csv --serv
 python -I fanout_generator.py $P schedules/example.json --log run.log.csv --csv stream.csv
 ```
 
-## The pool (2026-11-27)
+## The pool (2026-12-01)
 
-- **Location:** was `~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout/`; the Waymo pool
-  was deleted on 2026-12-01, as the paper moves to the City of Bellevue traffic videos. The description below is
-  kept for the results that were measured on it.
-- **Frames:** 4,955 unique frames, from 5 Waymo validation segments x 5 cameras x ~198 frames
-  (10 FPS). The camera CSVs and `raw/validation/*.parquet` hold the same frames, and the pool keeps
-  the CSV copies.
+```sh
+D=~/data/adaptive-baseline
+python -I build_pool.py $D/pool --model $D/model/yolo26n_top32.onnx \
+  --video $D/Bellevue_Bellevue_NE8th__2017-09-11_07-08-31.mp4 --camera bellevue_ne8th --start 0 --duration 300
+```
+
+- **Frames:** the first 5 minutes of NE 8th, all 9,000 frames (4.1 GB, ~5 min to build on the laptop). Camera name
+  `bellevue_ne8th`, `position` = frame index in the video.
 - **Vehicle fan-out at conf 0.25** (fan-out: frames):
-  `0:1805 1:999 2:622 3:424 4:367 5:308 6:157 7:99 8:68 9:38 10:38 11:17 12:8 13:4 14:1`.
-  Counts 0-10 are well supported. A mean above about 8 clamps a few percent of slots and repeats
-  frames.
-- **Higher fan-out:** at conf 0.15 the support reaches about 20, and adding persons (class 0)
-  widens it further.
+  `0:1214 1:717 2:1501 3:1301 4:1020 5:886 6:725 7:482 8:348 9:244 10:195 11:150 12:128 13:58 14:29 15:2`
+  (mean 3.9). Counts 0-12 are well supported. The traffic lights drive it: the per-second mean moves between 0 and
+  ~13, with empty stretches (e.g. video seconds 121-137) and peaks of 8-14 lasting tens of seconds; at 30 FPS the
+  count changes in only ~37% of consecutive frames.
+- **Preprocessing:** letterbox, not the center crop to 3:2 used for Waymo, which would cut off the left lanes and the
+  right road (crop: mean 4.5, range 0-13). At conf 0.15 the fan-out reaches 27 (mean 7.2), as distant vehicles have
+  low confidence at 480x320; persons are almost absent at 7 a.m.
+- **Earlier Waymo pool** (2026-11-27, deleted 2026-12-01): 4,955 frames from 5 validation segments x 5 cameras,
+  center-cropped to 3:2; vehicle fan-out 0-14 with most frames at 0-2. The stage-2 sweep below used it.
 
 ## Validated
+
+On Bellevue (2026-12-01, `test_stream.csv`, 40 frames, fan-out 0 to 14):
+- The pool's onnxruntime fan-out equals OpenVINO's (docker image, 2025.3) on all 9,000 frames.
+- Stage 1 + UNNEST in NES: 147 rows, the same fan-out on every frame, differences at most 8e-6 in confidence and
+  3.1e-5 px in boxes (`compare_stage1.py`).
+- Full two-stage query: 147 rows, all labels equal onnxruntime, probabilities within 6.8e-5; stage 2 at b = 1 and
+  b = 4 give the same rows (`check_stage2.py compare`). `video_fanout_stage2.test` passes (release build).
+
+On Waymo (before the switch):
 
 - On a 120-frame mixed schedule, stage 1 (onnxruntime) on every generated frame reproduces the
   logged fan-out: 0 mismatches. The timestamps match, and the TCP stream is byte-identical to the

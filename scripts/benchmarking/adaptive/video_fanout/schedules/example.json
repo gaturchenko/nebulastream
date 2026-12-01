@@ -8,6 +8,6 @@
     {"duration_s": 20, "dist": "poisson", "mean": 3},
     {"duration_s": 30, "dist": "poisson", "mean": {"ramp": [1, 10]}},
     {"duration_s": 40, "dist": "poisson", "mean": {"sin": {"mean": 5, "amplitude": 4, "period_s": 20}}},
-    {"dist": "recorded", "camera": "camera_1"}
+    {"dist": "recorded", "camera": "bellevue_ne8th", "start_s": 0, "duration_s": 60}
   ]
 }
