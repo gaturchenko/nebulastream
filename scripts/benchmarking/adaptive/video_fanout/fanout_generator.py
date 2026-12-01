@@ -17,14 +17,16 @@ Schedule (JSON):
       {"duration_s": 30, "dist": "bimodal", "low": 0, "high": 8, "p_high": 0.5},
       {"duration_s": 30, "dist": "poisson", "mean": {"ramp": [1, 10]}},
       {"duration_s": 60, "dist": "poisson", "mean": {"sin": {"mean": 4, "amplitude": 3, "period_s": 20}}},
-      {"dist": "recorded", "camera": "camera_1"}
+      {"dist": "recorded", "camera": "bellevue_ne8th", "start_s": 95, "duration_s": 40}
     ]
   }
 A numeric parameter is a constant, {"ramp": [from, to]} (linear over the phase) or
 {"sin": {"mean", "amplitude", "period_s"}}. A fractional const k is rounded stochastically, so its
-mean holds. "recorded" replays a camera's frames in their original order (optionally from
-"start" for "duration_s"), i.e. the real fan-out trace. A target the pool cannot meet is clamped
-to the nearest available count, and the clamp is logged and counted in the summary.
+mean holds. "recorded" replays a camera's frames in their original order (optionally from video
+second "start_s" for "duration_s"), i.e. the real fan-out trace. At a schedule fps below the
+video's (pool meta "fps"), it takes every round(video fps / fps)-th frame, so the replay covers
+real time. A target the pool cannot meet is clamped to the nearest available count, and the clamp
+is logged and counted in the summary.
 
 Within a count, frames are drawn in a shuffled cycle, so repeats only happen after every frame of
 that count has been used. Event timestamps are start_timestamp_ms + i * 1000 / fps.
@@ -36,7 +38,7 @@ Outputs (any combination):
 Without --csv or --serve it only plans the sequence and prints the summary.
 
 Usage: python fanout_generator.py POOL_DIR SCHEDULE.json [--log L.csv] [--csv O.csv | --serve 9100]
-                                  [--classes 2 3 5 7] [--conf 0.25] [--cameras camera_1 ...]
+                                  [--classes 2 3 5 7] [--conf 0.25] [--cameras bellevue_ne8th ...]
 """
 
 import argparse
@@ -61,6 +63,7 @@ class Pool:
     def __init__(self, directory: Path, classes, conf: float, cameras=None):
         meta = json.loads((directory / "meta.json").read_text())
         self.height, self.width, self.k, n = meta["height"], meta["width"], meta["k"], meta["n"]
+        self.fps = float(meta.get("fps", 10))
         self.frames = np.memmap(directory / "frames.u8", np.uint8, "r", shape=(n, 3, self.height, self.width))
         detections = np.load(directory / "detections.npy")
         with open(directory / "frames.csv", newline="") as f:
@@ -72,11 +75,14 @@ class Pool:
         for i in np.flatnonzero(self.usable):
             self.buckets.setdefault(int(self.counts[i]), []).append(int(i))
 
-    def recorded(self, camera: str):
+    def recorded(self, camera: str, start_s: float, stride: int):
+        """The camera's frames in video order from video second start_s, every stride-th one."""
         ids = [i for i, row in enumerate(self.info) if row["camera"] == camera]
         if not ids:
             raise SystemExit(f"no pool frames for camera {camera!r}")
-        return sorted(ids, key=lambda i: (int(self.info[i]["position"])))
+        ids = sorted(ids, key=lambda i: int(self.info[i]["position"]))
+        first = round(start_s * self.fps)
+        return [i for i in ids if int(self.info[i]["position"]) >= first][::stride]
 
 
 class Picker:
@@ -133,7 +139,8 @@ def plan(pool: Pool, schedule: dict):
     sequence = []
     for index, phase in enumerate(schedule["phases"]):
         if phase["dist"] == "recorded":
-            ids = pool.recorded(phase["camera"])[int(phase.get("start", 0)) :]
+            stride = max(1, round(pool.fps / fps))
+            ids = pool.recorded(phase["camera"], float(phase.get("start_s", 0)), stride)
             if "duration_s" in phase:
                 ids = ids[: round(phase["duration_s"] * fps)]
             for frame in ids:
