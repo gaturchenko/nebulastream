@@ -1,0 +1,22 @@
+# One worker with one worker thread, so that the pipelines of a query run one after another (sweep_stage2.py).
+# Topology:
+#
+#   ┌─────────────────────────┐
+#   │ localhost:8080 (S)(K)   │
+#   │ max_operators: 10000    │
+#   └─────────────────────────┘
+#
+workers:
+  - host: "localhost:8080"
+    data_address: "localhost:9090"
+    max_operators: 10000
+    config:
+      worker:
+        query_engine:
+          number_of_worker_threads: 1
+
+allow_source_placement:
+  - "localhost:8080"
+
+allow_sink_placement:
+  - "localhost:8080"

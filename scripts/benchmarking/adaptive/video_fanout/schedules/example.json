@@ -1,0 +1,13 @@
+{
+  "fps": 10,
+  "seed": 1,
+  "filter": {"classes": [2, 3, 5, 7], "conf": 0.25},
+  "phases": [
+    {"duration_s": 20, "dist": "const", "k": 3},
+    {"duration_s": 20, "dist": "bimodal", "low": 0, "high": 6, "p_high": 0.5},
+    {"duration_s": 20, "dist": "poisson", "mean": 3},
+    {"duration_s": 30, "dist": "poisson", "mean": {"ramp": [1, 10]}},
+    {"duration_s": 40, "dist": "poisson", "mean": {"sin": {"mean": 5, "amplitude": 4, "period_s": 20}}},
+    {"dist": "recorded", "camera": "camera_1"}
+  ]
+}
