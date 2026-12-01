@@ -21,7 +21,18 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
 | `export_stage2.py` | Exports stage 2: DeiT (tiny/small, from the local HF cache) with the ImageNet normalisation inside, `[N,3,224,224] -> [N,2]` (top-1 ImageNet class, softmax probability). |
 | `check_stage2.py` | `write` emits the full two-stage query (no expected rows); `compare` recomputes stage 2 per output row in onnxruntime from the engine's boxes, and checks that several runs (e.g. batch sizes) hold the same rows. |
 | `video_fanout_stage2.test` | The query as a systest with expected rows: stage 1 unbatched, DeiT-tiny in batches of 4, on the 40-frame stream `stage1_check.csv`. |
+| `requirements.txt` | Python packages of the scripts. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
+
+## Data and environment
+
+- **`~/data/adaptive-baseline/`** (210 MB) is the systest `--data` directory of `video_fanout_stage2.test`:
+  `model/` (`yolo26n_top32.onnx`, `deit_tiny_top1.onnx`, `deit_small_top1.onnx`), the 40-frame Waymo stream
+  `stage1_check.csv` with its schedule and generator log, and `sweep/` with the sweep results.
+- **Python:** `requirements.txt` lists the packages the scripts import, at the versions they were run with.
+  `export_stage1.py` takes the YOLO26n weights (`--weights`, ultralytics downloads `yolo26n.pt` if missing);
+  `export_stage2.py` reads DeiT from the local Hugging Face cache.
+- **ovc:** the docker image ships ovc 2025.3, the version `CREATE MODEL` requires; no host venv is needed for systest.
 
 ## UNNEST
 
@@ -92,7 +103,7 @@ FROM MODEL_INFERENCE(classify,
   `--data` (the systest binary resolves `stage1_check.csv` and the models there):
 
   ```
-  D=~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout
+  D=~/data/adaptive-baseline
   docker run --rm -u $(id -u):$(id -g) -v $PWD:/tmp/nebulastream -v $D:$D -w /tmp/nebulastream \
     nebulastream/nes-development:local cmake-build-release-docker/nes-systests/systest/systest \
     -t /tmp/nebulastream/scripts/benchmarking/adaptive/video_fanout/video_fanout_stage2.test --data $D --workingDir /tmp/fanout_wd
@@ -100,8 +111,12 @@ FROM MODEL_INFERENCE(classify,
 
 ## Stage-2 cost sweep
 
+`prepare` generates the streams from a frame pool (see "The pool"); `run` and `summarize` only need the data
+directory. The results below are kept in `~/data/adaptive-baseline/sweep/` (`results.csv`, the per-k
+`BenchmarkResults_k*.json`, schedules and generator logs; the streams were not kept).
+
 ```sh
-D=~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout
+D=<data directory holding pool/ and model/>
 python -I sweep_stage2.py prepare $D --ks 1 2 4 8 --frames 40     # streams + one test per k in $D/sweep/
 python -I sweep_stage2.py run $D --build cmake-build-release-docker --rounds 2
 python -I sweep_stage2.py summarize $D                            # $D/sweep/results.csv
@@ -164,7 +179,7 @@ CROP_RESIZE):
   its count bucket is used up. The summary reports the number of distinct frames.
 
 ```sh
-P=~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout/pool
+P=<data directory>/pool
 python -I fanout_generator.py $P schedules/example.json                      # plan + summary only
 python -I fanout_generator.py $P schedules/example.json --log run.log.csv --serve 9100
 python -I fanout_generator.py $P schedules/example.json --log run.log.csv --csv stream.csv
@@ -172,8 +187,9 @@ python -I fanout_generator.py $P schedules/example.json --log run.log.csv --csv 
 
 ## The pool (2026-11-27)
 
-- **Location:** `~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout/`,
-  holding `pool/` (2.3 GB) and `model/yolo26n_top32.onnx`.
+- **Location:** was `~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout/`; the Waymo pool
+  was deleted on 2026-12-01, as the paper moves to the City of Bellevue traffic videos. The description below is
+  kept for the results that were measured on it.
 - **Frames:** 4,955 unique frames, from 5 Waymo validation segments x 5 cameras x ~198 frames
   (10 FPS). The camera CSVs and `raw/validation/*.parquet` hold the same frames, and the pool keeps
   the CSV copies.
