@@ -175,18 +175,30 @@ Per record, the operator:
 
 ### 6. Batched execution
 
-With `optimizer.inference_batch_size` above 1 (default 1), the
-`DecideInferenceBatching` rule attaches an `InferenceBatchingTrait` to every
-`InferModelLogicalOperator` whose model declares a dynamic batch dimension and whose output
-grows with it. The importer checks the latter by reshaping the model to a batch of 2 and
-expecting the output's leading dimension to go from 1 to 2. Models that reduce over the batch
-or emit per-sample results run one tuple at a time, with a warning. The importer resolves
+A model's batch size is declared when it is registered:
+
+```sql
+CREATE MODEL classify ('model/deit_tiny_top1.onnx')
+INPUT (crop VARSIZED)
+OUTPUT (label FLOAT32, prob FLOAT32)
+SET (8 AS INFERENCE.BATCH_SIZE);
+```
+
+For a size above 1, the `DecideInferenceBatching` rule attaches an `InferenceBatchingTrait`
+to every `InferModelLogicalOperator` that uses the model. Models without the option, or with
+size 1, run one tuple at a time. The size is part of the model's `ModelSettings`, which the
+coordinator stores in its catalog (`ml_model.settings`) and which distinguish "not declared" from 1.
+`CREATE MODEL` rejects a size of 0, an unknown option, and a size above
+1 for a model that cannot be batched.
+The model must declare a dynamic batch dimension, and its output has to grow with it.
+The importer checks the latter by reshaping the model to a
+batch of 2 and expecting the output's leading dimension to go from 1 to 2, so models that
+reduce over the batch or emit per-sample results cannot be batched. The importer resolves
 that dimension to 1 only in the shape metadata. In turn, the stored IR keeps it dynamic, so
 every runtime fills it with the batch size through `reshape`, and the output's
 leading dimension has to grow with the batch. A model exported with a fixed batch
-of 1 is not batched, as its graph may depend on that 1 elsewhere (a `Reshape` to
-`[1, -1]`, a softmax over axis 0, ...). It keeps processing one tuple at a time, with
-a warning. The compiled-model cache is keyed by IR payload
+of 1 cannot be batched, as its graph may depend on that 1 elsewhere (a `Reshape` to
+`[1, -1]`, a softmax over axis 0, etc.). The compiled-model cache is keyed by IR payload
 and batch size. A partial batch is zero-padded, and each tuple's output is
 read from its own slot of the output tensor.
 

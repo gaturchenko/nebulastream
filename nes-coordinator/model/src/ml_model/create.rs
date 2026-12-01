@@ -29,9 +29,16 @@ pub struct CreateMlModel {
     pub output_schema: Json,
     #[serde(default)]
     pub imported: serde_json::Value,
+    /// The options of `CREATE MODEL ... SET (...)`, e.g. `{"batchSize": 8}`.
+    #[serde(default = "no_settings")]
+    pub settings: serde_json::Value,
     /// Return the existing model with this name instead of failing, as with SQL `CREATE ... IF NOT EXISTS`.
     #[serde(default)]
     pub if_not_exists: bool,
+}
+
+fn no_settings() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -40,13 +47,18 @@ impl proptest::arbitrary::Arbitrary for CreateMlModel {
     type Strategy = proptest::strategy::BoxedStrategy<Self>;
     fn arbitrary_with((): ()) -> Self::Strategy {
         use proptest::strategy::Strategy;
-        ("[a-z][a-z0-9_]{2,29}", "/[a-z]{1,8}/[a-z]{1,8}\\.onnx")
-            .prop_map(|(name, path)| Self {
+        (
+            "[a-z][a-z0-9_]{2,29}",
+            "/[a-z]{1,8}/[a-z]{1,8}\\.onnx",
+            proptest::option::of(1u64..64),
+        )
+            .prop_map(|(name, path, batch_size)| Self {
                 name,
                 path,
                 input_schema: serde_json::json!({}),
                 output_schema: serde_json::json!({}),
                 imported: serde_json::json!({}),
+                settings: serde_json::json!({ "batchSize": batch_size }),
                 if_not_exists: false,
             })
             .boxed()
@@ -70,6 +82,7 @@ impl Execute for CreateMlModel {
             input_schema: Set(self.input_schema.clone()),
             output_schema: Set(self.output_schema.clone()),
             imported: Set(self.imported.clone()),
+            settings: Set(self.settings.clone()),
         }
         .insert(conn)
         .await

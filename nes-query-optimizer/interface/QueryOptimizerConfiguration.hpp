@@ -39,17 +39,13 @@ struct QueryOptimizerConfiguration
     QueryOptimizerConfiguration() = delete;
 
     QueryOptimizerConfiguration(
-        StreamJoinStrategy joinStrategy,
-        QueryOptimizerNetworkConfiguration network,
-        uint64_t inferenceBatchSize,
-        InferenceOptions inferenceOptions = {})
-        : joinStrategy(joinStrategy), network(network), inferenceBatchSize(inferenceBatchSize), inferenceOptions(inferenceOptions)
+        StreamJoinStrategy joinStrategy, QueryOptimizerNetworkConfiguration network, InferenceOptions inferenceOptions = {})
+        : joinStrategy(joinStrategy), network(network), inferenceOptions(inferenceOptions)
     {
     }
 
     StreamJoinStrategy joinStrategy;
     QueryOptimizerNetworkConfiguration network;
-    uint64_t inferenceBatchSize;
     /// How every InferModel operator executes its model.
     InferenceOptions inferenceOptions;
 

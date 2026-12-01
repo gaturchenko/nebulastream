@@ -57,25 +57,6 @@ const ConfigField<StreamJoinStrategy> JOIN_STRATEGY{
     StreamJoinStrategy::OPTIMIZER_CHOOSES,
     "OPTIMIZER_CHOOSES"};
 
-const ConfigField<uint64_t> INFERENCE_BATCH_SIZE{
-    Identifier::parse("inference_batch_size"),
-    "Inference Batch Size",
-    [](const ConfigLiteral& literal)
-    {
-        return tryGetOr<int64_t>(literal, expectedType<uint64_t>())
-            .and_then(narrowConfigValue<int64_t, uint64_t>)
-            .and_then(
-                [](const uint64_t value) -> std::expected<uint64_t, Exception>
-                {
-                    if (value == 0)
-                    {
-                        return std::unexpected{InvalidConfigParameter("Inference batch size cannot be zero")};
-                    }
-                    return value;
-                });
-    },
-    uint64_t{1}};
-
 const ConfigField<InferenceExecutionMode> INFERENCE_EXECUTION_MODE{
     Identifier::parse("inference_execution_mode"),
     "Inference Execution Mode [ACCURACY|PERFORMANCE]. PERFORMANCE lets the backend compute in a lower floating-point "
@@ -126,7 +107,6 @@ Schema<QualifiedErasedConfigField, Ordered> QueryOptimizerConfiguration::getConf
     return createConfigSchema(
         Identifier::parse("optimizer"),
         JOIN_STRATEGY,
-        INFERENCE_BATCH_SIZE,
         INFERENCE_EXECUTION_MODE,
         INFERENCE_PRECISION,
         QueryOptimizerNetworkConfiguration::getConfigSchema());
@@ -137,7 +117,6 @@ QueryOptimizerConfiguration QueryOptimizerConfiguration::fromConfig(const Instan
     return {
         config.get(JOIN_STRATEGY),
         QueryOptimizerNetworkConfiguration::fromConfig(config),
-        config.get(INFERENCE_BATCH_SIZE),
         InferenceOptions{.executionMode = config.get(INFERENCE_EXECUTION_MODE), .precision = config.get(INFERENCE_PRECISION)}};
 }
 

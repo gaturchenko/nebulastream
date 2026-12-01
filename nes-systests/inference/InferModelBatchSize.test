@@ -1,0 +1,98 @@
+# name: inference/InferModelBatchSize.test
+# description: A batch size declared with the model (CREATE MODEL ... SET (n AS INFERENCE.BATCH_SIZE)) applies to every
+#              operator using that model; without one, the model runs unbatched. Results must not depend on it. The nine
+#              input records fill two batches of four and leave a partial one. Invalid options are covered by the
+#              StatementBinder and ModelCatalog unit tests, as a failing CREATE statement aborts the whole test file.
+# groups: [Inference]
+
+CREATE LOGICAL SOURCE stream(p1 FLOAT32 NOT NULL, p2 FLOAT32 NOT NULL, p3 FLOAT32 NOT NULL, p4 FLOAT32 NOT NULL);
+CREATE PHYSICAL SOURCE FOR stream TYPE File;
+ATTACH INLINE
+6.1,3.5,1.4,0.2
+4.9,3.0,1.4,0.2
+4.7,3.2,1.3,0.2
+6.1,3.5,1.4,0.2
+4.9,3.0,1.4,0.2
+4.7,3.2,1.3,0.2
+6.1,3.5,1.4,0.2
+4.9,3.0,1.4,0.2
+4.7,3.2,1.3,0.2
+
+# The same model registered three times: batched by 4, explicitly unbatched, and without a declared batch size.
+CREATE MODEL irisBatched ('model/iris.onnx')
+INPUT (p1 FLOAT32, p2 FLOAT32, p3 FLOAT32, p4 FLOAT32)
+OUTPUT (setosa FLOAT32, versicolor FLOAT32, virginica FLOAT32)
+SET (4 AS INFERENCE.BATCH_SIZE);
+
+CREATE MODEL irisUnbatched ('model/iris.onnx')
+INPUT (p1 FLOAT32, p2 FLOAT32, p3 FLOAT32, p4 FLOAT32)
+OUTPUT (setosa FLOAT32, versicolor FLOAT32, virginica FLOAT32)
+SET (1 AS inference.batch_size);
+
+CREATE MODEL irisDefault ('model/iris.onnx')
+INPUT (p1 FLOAT32, p2 FLOAT32, p3 FLOAT32, p4 FLOAT32)
+OUTPUT (setosa FLOAT32, versicolor FLOAT32, virginica FLOAT32);
+
+# A model with a fixed batch dimension accepts a batch size of 1.
+CREATE MODEL inspections ('model/inspections.onnx')
+INPUT (f1 FLOAT32, f2 FLOAT32, f3 FLOAT32, f4 FLOAT32, f5 FLOAT32)
+OUTPUT (v1 FLOAT32)
+SET (1 AS INFERENCE.BATCH_SIZE);
+
+CREATE SINK result(p1 FLOAT32 NOT NULL, p2 FLOAT32 NOT NULL, p3 FLOAT32 NOT NULL, p4 FLOAT32 NOT NULL, setosa FLOAT32 NOT NULL, versicolor FLOAT32 NOT NULL, virginica FLOAT32 NOT NULL) TYPE File;
+CREATE SINK twoStages(p1 FLOAT32 NOT NULL, stage1 FLOAT32 NOT NULL, setosa FLOAT32 NOT NULL) TYPE File;
+
+SELECT * FROM MODEL_INFERENCE(irisBatched, stream)
+INTO result;
+----
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+
+SELECT * FROM MODEL_INFERENCE(irisUnbatched, stream)
+INTO result;
+----
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+
+# Two inference operators with different batch sizes in one query: the first one batched by 4, the second unbatched.
+SELECT p1, stage1, setosa
+FROM MODEL_INFERENCE(irisUnbatched, (SELECT p1, p2, p3, p4, setosa AS stage1 FROM MODEL_INFERENCE(irisBatched, stream)))
+INTO twoStages;
+----
+6.1,0.946717,0.946717
+4.9,0.888224,0.888224
+4.7,0.898816,0.898816
+6.1,0.946717,0.946717
+4.9,0.888224,0.888224
+4.7,0.898816,0.898816
+6.1,0.946717,0.946717
+4.9,0.888224,0.888224
+4.7,0.898816,0.898816
+
+# Without a declared batch size the model runs unbatched.
+SELECT * FROM MODEL_INFERENCE(irisDefault, stream)
+INTO result;
+----
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012
+6.1,3.5,1.4,0.2,0.946717,0.051443,0.00184
+4.9,3.0,1.4,0.2,0.888224,0.103913,0.007863
+4.7,3.2,1.3,0.2,0.898816,0.094172,0.007012

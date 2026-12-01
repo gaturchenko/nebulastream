@@ -40,6 +40,10 @@ pub struct Model {
     #[serde(skip)]
     #[sea_orm(column_type = "JsonBinary")]
     pub imported: Json,
+    /// The options of `CREATE MODEL ... SET (...)` as the planner sends them, e.g. `{"batchSize": 8}`.
+    /// Empty when the model was registered without options.
+    #[sea_orm(column_type = "JsonBinary")]
+    pub settings: Json,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -67,6 +71,7 @@ mod tests {
         assert_eq!(first.input_schema, req.input_schema);
         assert_eq!(first.output_schema, req.output_schema);
         assert_eq!(first.imported, req.imported);
+        assert_eq!(first.settings, req.settings);
         let second = other.execute(&db).await.unwrap();
         assert_eq!(GetMlModel::all().execute(&db).await.unwrap().len(), 2);
 

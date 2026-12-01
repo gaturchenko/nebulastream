@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <set>
 #include <string_view>
 #include <typeindex>
@@ -26,15 +25,14 @@ namespace NES
 {
 
 /// Decides whether and how each InferModel operator batches its model invocations.
-/// If the batch size is above 1, it attaches an InferenceBatchingTrait to every InferModel operator whose model declares a
-/// dynamic batch dimension. A model with a fixed batch dimension keeps running one tuple at a time.
+/// The batch size of an operator is the one declared with its model.
+/// If it is above 1, the operator gets an InferenceBatchingTrait, otherwise configured single-tuple.
+/// The catalog only accepts such a size for a model with a dynamic batch dimension.
 /// The strategy is INTRA_BUFFER by default and CROSS_BUFFER when the operator consumes the results of a windowed aggregation.
 class DecideInferenceBatchingRule
 {
 public:
     static PlanRuleRegistryReturnType create(PlanRuleRegistryArguments arguments);
-
-    explicit DecideInferenceBatchingRule(const uint64_t batchSize) : batchSize(batchSize) { }
 
     static constexpr std::string_view NAME = "DecideInferenceBatchingRule";
 
@@ -42,9 +40,6 @@ public:
     [[nodiscard]] std::set<std::type_index> needs() const;
 
     bool operator==(const DecideInferenceBatchingRule& other) const;
-
-private:
-    uint64_t batchSize;
 };
 
 static_assert(RuleConcept<DecideInferenceBatchingRule, LogicalPlan>);

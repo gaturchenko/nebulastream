@@ -29,7 +29,6 @@
 #include <Rules/PlanVisitor.hpp>
 #include <Traits/InferenceBatchingTrait.hpp>
 #include <Traits/TraitSet.hpp>
-#include <Util/Logger/Logger.hpp>
 #include <PlanRuleRegistry.hpp>
 
 namespace NES
@@ -68,21 +67,18 @@ std::set<std::type_index> DecideInferenceBatchingRule::needs() const
 LogicalPlan DecideInferenceBatchingRule::apply(const LogicalPlan& queryPlan) const
 {
     PlanVisitor<> visitor{
-        [this](const LogicalOperator& op, const std::vector<LogicalOperator>& children) -> PlanVisitor<>::UpResult
+        [](const LogicalOperator& op, const std::vector<LogicalOperator>& children) -> PlanVisitor<>::UpResult
         {
             auto rebuilt = op.withChildren(children);
             const auto inferModel = rebuilt.tryGetAs<InferModelLogicalOperator>();
-            if (batchSize <= 1 || !inferModel.has_value())
+            if (!inferModel.has_value())
             {
                 return rebuilt;
             }
-            if (const auto& model = inferModel.value().get().getModel(); !model.getImported().supportsBatching())
+            /// The batch size is declared with the model, otherwise run unbatched.
+            const auto batchSize = inferModel.value().get().getModel().getSettings().batchSize.value_or(1);
+            if (batchSize <= 1)
             {
-                NES_WARNING(
-                    "Model '{}' runs without batching: its batch dimension is not dynamic or its output does not grow with "
-                    "the batch, so it cannot be widened to the inference batch size {}",
-                    model.getName(),
-                    batchSize);
                 return rebuilt;
             }
             const auto strategy
@@ -95,14 +91,15 @@ LogicalPlan DecideInferenceBatchingRule::apply(const LogicalPlan& queryPlan) con
     return visitor.apply(queryPlan);
 }
 
-bool DecideInferenceBatchingRule::operator==(const DecideInferenceBatchingRule& other) const
+/// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+bool DecideInferenceBatchingRule::operator==(const DecideInferenceBatchingRule&) const
 {
-    return batchSize == other.batchSize;
+    return true;
 }
 
 /// NOLINTNEXTLINE(performance-unnecessary-value-param)
-PlanRuleRegistryReturnType DecideInferenceBatchingRule::create(PlanRuleRegistryArguments arguments)
+PlanRuleRegistryReturnType DecideInferenceBatchingRule::create(PlanRuleRegistryArguments /*arguments*/)
 {
-    return DecideInferenceBatchingRule{arguments.defaultQueryOptimization.inferenceBatchSize};
+    return DecideInferenceBatchingRule{};
 }
 }

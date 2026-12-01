@@ -15,6 +15,7 @@
 #include <Model.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -59,6 +60,8 @@ struct
     std::optional<Reflected> imported;
     std::optional<Schema<UnqualifiedUnboundField, Ordered>> inputs;
     std::optional<Schema<UnqualifiedUnboundField, Ordered>> outputs;
+    /// Absent in plans serialized before model settings existed, which then read as no settings.
+    std::optional<uint64_t> batchSize;
 };
 }
 
@@ -162,28 +165,28 @@ Reflected Reflector<RegisteredModel>::operator()(const RegisteredModel& model, c
             .path = std::make_optional(model.getPath().string()),
             .imported = std::make_optional(Reflector<ImportedModel>{}(model.getImported(), context)),
             .inputs = std::make_optional(model.getSchema().inputs),
-            .outputs = std::make_optional(model.getSchema().outputs)});
+            .outputs = std::make_optional(model.getSchema().outputs),
+            .batchSize = model.getSettings().batchSize});
 }
 
 RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
 {
-    auto [name, path, imported, inputs, outputs] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
+    auto [name, path, imported, inputs, outputs, batchSize] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
     if (!name.has_value() || !path.has_value() || !imported.has_value() || !inputs.has_value() || !outputs.has_value())
     {
         throw CannotDeserialize("Failed to deserialize RegisteredModel");
     }
-    /// Bypasses catalog validation: the coordinator already validated; the worker trusts the reflected form.
-    /// Schema's user-declared destructor suppresses its implicit move ctor; std::move on the field initializers
-    /// would just rebind to copy-from-const-ref. Pass by value.
+
     ModelSchema schema{.inputs = inputs.value(), .outputs = outputs.value()};
     return RegisteredModel{
         std::move(name).value(),
         std::filesystem::path(std::move(path).value()),
         context.unreflect<ImportedModel>(imported.value()),
-        std::move(schema)};
+        std::move(schema),
+        ModelSettings{.batchSize = batchSize}};
 }
 
-RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path path, ModelSchema schema)
+RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path path, ModelSchema schema, ModelSettings settings)
 {
     if (!std::filesystem::exists(path))
     {
@@ -237,7 +240,24 @@ RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path 
     validateSide(schema.inputs, imported->getInputShape(), "input");
     validateSide(schema.outputs, imported->getOutputShape(), "output");
 
-    return {std::move(name), std::move(path), std::move(*imported), std::move(schema)};
+    if (settings.batchSize.has_value())
+    {
+        if (*settings.batchSize == 0)
+        {
+            throw InvalidConfigParameter("Model '{}': INFERENCE.BATCH_SIZE must be at least 1", name);
+        }
+        /// A pinned batch size is an explicit request, so a model that cannot be batched fails here.
+        if (*settings.batchSize > 1 and not imported->supportsBatching())
+        {
+            throw InvalidConfigParameter(
+                "Model '{}' cannot run with INFERENCE.BATCH_SIZE {}: its batch dimension is not dynamic or its output does not "
+                "grow with the batch",
+                name,
+                *settings.batchSize);
+        }
+    }
+
+    return {std::move(name), std::move(path), std::move(*imported), std::move(schema), std::move(settings)};
 }
 
 }

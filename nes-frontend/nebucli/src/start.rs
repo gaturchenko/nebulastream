@@ -157,6 +157,9 @@ struct Model {
     path: String,
     input: Vec<SchemaField>,
     output: Vec<SchemaField>,
+    /// The inference batch size of every operator using the model, as `SET (n AS INFERENCE.BATCH_SIZE)` in SQL.
+    #[serde(default)]
+    batch_size: Option<u64>,
 }
 
 /// Replaces a pair of surrounding backticks with double quotes.
@@ -180,12 +183,17 @@ impl Model {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let options = self
+            .batch_size
+            .map(|n| format!(" SET ({n} AS INFERENCE.BATCH_SIZE)"))
+            .unwrap_or_default();
         format!(
-            "CREATE MODEL IF NOT EXISTS {} ('{}') INPUT ({}) OUTPUT ({})",
+            "CREATE MODEL IF NOT EXISTS {} ('{}') INPUT ({}) OUTPUT ({}){}",
             sql_identifier(&self.name),
             self.path.replace('\'', "''"),
             fields(&self.input),
             fields(&self.output),
+            options,
         )
     }
 }

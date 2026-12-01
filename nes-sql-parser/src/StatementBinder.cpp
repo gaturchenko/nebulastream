@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <Util/Strings.hpp>
 
 #include <unordered_map>
@@ -270,7 +271,60 @@ public:
             .path = modelPath,
             .inputs = std::move(inputSchemaExp).value(),
             .outputs = std::move(outputSchemaExp).value(),
-            .ifNotExists = modelDefAST->ifNotExists() != nullptr};
+            .ifNotExists = modelDefAST->ifNotExists() != nullptr,
+            .batchSize = bindModelBatchSize(modelDefAST)};
+    }
+
+    /// Reads the model options of CREATE MODEL ... SET (...).
+    /// Currently, the only option is INFERENCE.BATCH_SIZE.
+    static std::optional<uint64_t> bindModelBatchSize(AntlrSQLParser::CreateModelDefinitionContext* modelDefAST)
+    {
+        if (modelDefAST->optionsClause() == nullptr)
+        {
+            return std::nullopt;
+        }
+        static const auto InferenceIdentifier = Identifier::parse("INFERENCE");
+        static const auto BatchSizeIdentifier = Identifier::parse("BATCH_SIZE");
+        std::optional<uint64_t> batchSize;
+        for (const auto& [optionNamespace, options] : bindConfigOptions(modelDefAST->optionsClause()->options->namedConfigExpression()))
+        {
+            for (const auto& [key, value] : options)
+            {
+                if (optionNamespace != InferenceIdentifier or key != BatchSizeIdentifier)
+                {
+                    throw InvalidConfigParameter(
+                        "Unknown model option {}.{}, the supported option is INFERENCE.BATCH_SIZE", optionNamespace, key);
+                }
+                const auto* literal = std::get_if<Literal>(&value);
+                const auto parsed = literal == nullptr
+                    ? std::optional<int64_t>{}
+                    : std::visit(
+                          []<typename T>(const T& raw) -> std::optional<int64_t>
+                          {
+                              if constexpr (std::is_same_v<T, int64_t>)
+                              {
+                                  return raw;
+                              }
+                              else if constexpr (std::is_same_v<T, uint64_t>)
+                              {
+                                  return raw <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                                      ? std::optional{static_cast<int64_t>(raw)}
+                                      : std::nullopt;
+                              }
+                              else
+                              {
+                                  return std::nullopt;
+                              }
+                          },
+                          *literal);
+                if (not parsed.has_value() or *parsed < 1)
+                {
+                    throw InvalidConfigParameter("Model option INFERENCE.BATCH_SIZE must be an integer of at least 1");
+                }
+                batchSize = static_cast<uint64_t>(*parsed);
+            }
+        }
+        return batchSize;
     }
 
     Statement bindCreateStatement(AntlrSQLParser::CreateStatementContext* createAST) const
