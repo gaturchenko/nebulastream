@@ -206,6 +206,8 @@ pub(crate) fn get_ml_model(cx: &PlanningTransaction, name: &str) -> Result<Strin
                 "imported": model.imported,
                 "inputs": model.input_schema,
                 "outputs": model.output_schema,
+                // RegisteredModel reflects its settings as top-level fields; a missing one is unset.
+                "batchSize": model.settings.get("batchSize"),
         })
         .to_string())
     })

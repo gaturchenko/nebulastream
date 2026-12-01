@@ -715,6 +715,8 @@ OUTPUT (setosa FLOAT32, versicolor FLOAT32, virginica FLOAT32);
 
 - The `INPUT` fields must match the model's input tensor shape and types. Each field maps to one element of the input tensor.
 - The `OUTPUT` fields must match the model's output tensor shape and types.
+- `SET (n AS INFERENCE.BATCH_SIZE)` after `OUTPUT` runs every `MODEL_INFERENCE` that uses the model with batches of `n` tuples. Without it the model runs one tuple at a time.
+- A size above 1 requires a model with a dynamic batch dimension, other options are rejected.
 - The following model formats are supported:
     - ONNX
     - TensorFlow (TF frozen graph / graph text, SavedModel, MetaGraph)
