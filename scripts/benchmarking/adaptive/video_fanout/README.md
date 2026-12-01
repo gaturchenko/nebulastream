@@ -20,6 +20,7 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
 | `check_crops.py` | `write` emits a stage 1 + UNNEST + CROP_RESIZE systest (no expected rows); `compare` checks its sink output against torchvision `roi_align(aligned=True, sampling_ratio=1)` on the same frames and boxes. |
 | `export_stage2.py` | Exports stage 2: DeiT (tiny/small, from the local HF cache) with the ImageNet normalisation inside, `[N,3,224,224] -> [N,2]` (top-1 ImageNet class, softmax probability). |
 | `check_stage2.py` | `write` emits the full two-stage query (no expected rows); `compare` recomputes stage 2 per output row in onnxruntime from the engine's boxes, and checks that several runs (e.g. batch sizes) hold the same rows. |
+| `video_fanout_stage2.test` | The query as a systest with expected rows: stage 1 unbatched, DeiT-tiny in batches of 4, on the 40-frame stream `stage1_check.csv`. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
 
 ## UNNEST
@@ -84,6 +85,18 @@ FROM MODEL_INFERENCE(classify,
 - **Per-stage batch size:** `CREATE MODEL ... SET (n AS INFERENCE.BATCH_SIZE)` sets a model's batch size; without it
   (or with `1`) the model runs unbatched. `check_stage2.py write --batch-detect 1 --batch-classify 8`
   emits these clauses, which keeps stage 1 unbatched (no padding) while stage 2 is batched.
+- **Test:** `video_fanout_stage2.test` runs the query with stage 1 at `SET (1 ...)` and stage 2 at `SET (4 ...)`. Its
+  sink holds timestamp and label only: the labels equal onnxruntime on every crop, while boxes and probabilities differ
+  from it by ~1e-4, more than systest's float tolerance. The expected rows are the engine's, after `check_stage2.py
+  compare` confirmed them against onnxruntime. Run it from the repository root, with the fan-out data directory as
+  `--data` (the systest binary resolves `stage1_check.csv` and the models there):
+
+  ```
+  D=~/PycharmProjects/nes-inference-datasets-models/unstructured/Waymo/fanout
+  docker run --rm -u $(id -u):$(id -g) -v $PWD:/tmp/nebulastream -v $D:$D -w /tmp/nebulastream \
+    nebulastream/nes-development:local cmake-build-release-docker/nes-systests/systest/systest \
+    -t /tmp/nebulastream/scripts/benchmarking/adaptive/video_fanout/video_fanout_stage2.test --data $D --workingDir /tmp/fanout_wd
+  ```
 
 ## Stage-2 cost sweep
 
@@ -176,8 +189,6 @@ python -I fanout_generator.py $P schedules/example.json --log run.log.csv --csv 
 - On a 120-frame mixed schedule, stage 1 (onnxruntime) on every generated frame reproduces the
   logged fan-out: 0 mismatches. The timestamps match, and the TCP stream is byte-identical to the
   CSV.
-- The engine's OpenVINO output equalled onnxruntime exactly on the cascade query
-  (`../video_cascade`).
 - Stage 1 + UNNEST in NES on a 40-frame generated stream (2026-11-30): 205 rows, as expected; the
   fan-out is identical on every frame; the largest differences are 3e-6 in confidence and 2e-4 px
   in box coordinates (`compare_stage1.py`).
@@ -187,6 +198,7 @@ python -I fanout_generator.py $P schedules/example.json --log run.log.csv --csv 
   on the same crops, and probabilities agree within 6e-5. Runs at the former global `inference_batch_size` 1, 2, 4 and 8 give the
   same rows (`check_stage2.py`). With stage 1 pinned to 1 and stage 2 to 1/2/4/8 via `SET`, the plan has
   `InferModelPhysicalOperator` on the source node and `BatchInferModelPhysicalOperator` (b > 1) on the sink node, and
-  the rows are again identical and equal onnxruntime.
+  the rows are again identical and equal onnxruntime. `video_fanout_stage2.test` (stage 2 at b = 4) passes
+  (2026-12-01, release build).
 - TCP pacing is exact at 20 and 100 FPS (encoding costs ~6 ms per frame, so roughly 160 FPS is the
   limit).
