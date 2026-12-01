@@ -271,7 +271,11 @@ std::expected<CreateModelStatementResult, Exception> ModelStatementHandler::oper
 
     try
     {
-        modelCatalog->registerModel(statement.name, statement.path, ModelSchema{.inputs = statement.inputs, .outputs = statement.outputs});
+        modelCatalog->registerModel(
+            statement.name,
+            statement.path,
+            ModelSchema{.inputs = statement.inputs, .outputs = statement.outputs},
+            ModelSettings{.batchSize = statement.batchSize});
     }
     catch (const Exception& e)
     {

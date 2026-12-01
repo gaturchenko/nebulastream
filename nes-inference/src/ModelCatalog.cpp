@@ -25,9 +25,9 @@
 namespace NES
 {
 
-void ModelCatalog::registerModel(std::string name, std::filesystem::path path, ModelSchema schema)
+void ModelCatalog::registerModel(std::string name, std::filesystem::path path, ModelSchema schema, ModelSettings settings)
 {
-    auto registered = RegisteredModel::create(name, std::move(path), std::move(schema));
+    auto registered = RegisteredModel::create(name, std::move(path), std::move(schema), std::move(settings));
     entries.insert_or_assign(std::move(name), std::move(registered));
 }
 

@@ -578,6 +578,10 @@ Each model entry requires:
 - `input` - List of input fields with name and type (must match the model's input tensor)
 - `output` - List of output fields with name and type (must match the model's output tensor)
 
+Optionally, `batch_size` sets the inference batch size of every operator using the model, like
+`SET (n AS INFERENCE.BATCH_SIZE)` in SQL (a model with a dynamic batch dimension is required).
+Without it, the model runs unbatched.
+
 For the equivalent SQL syntax and full usage examples, see `guide/query_api.md`.
 
 **Example: Complete Topology with Model Inference**

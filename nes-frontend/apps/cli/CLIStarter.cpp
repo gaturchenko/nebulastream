@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -156,6 +157,8 @@ struct Model
     std::string path;
     std::vector<SchemaField> input;
     std::vector<SchemaField> output;
+    /// Same as CREATE MODEL ... SET (n AS INFERENCE.BATCH_SIZE); unset runs unbatched.
+    std::optional<uint64_t> batchSize;
 };
 
 struct QueryConfig
@@ -408,6 +411,10 @@ struct convert<NES::CLI::Model>
         rhs.path = node["path"].as<std::string>();
         rhs.input = node["input"].as<std::vector<NES::CLI::SchemaField>>();
         rhs.output = node["output"].as<std::vector<NES::CLI::SchemaField>>();
+        if (node["batch_size"].IsDefined())
+        {
+            rhs.batchSize = node["batch_size"].as<uint64_t>();
+        }
         return true;
     }
 };
@@ -617,7 +624,7 @@ std::vector<NES::Statement> loadStatements(const NES::CLI::QueryConfig& topology
                 .sinkConfig = bindConfig(config),
                 .formatConfig = bindConfig(parserConfig)});
     }
-    for (const auto& [name, path, input, output] : models)
+    for (const auto& [name, path, input, output, batchSize] : models)
     {
         const auto toModelFields = [](const std::vector<NES::CLI::SchemaField>& fields)
         {
@@ -635,7 +642,8 @@ std::vector<NES::Statement> loadStatements(const NES::CLI::QueryConfig& topology
                 | std::ranges::to<NES::Schema<NES::UnqualifiedUnboundField, NES::Ordered>>();
         };
         statements.emplace_back(
-            NES::CreateModelStatement{.name = name, .path = path, .inputs = toModelFields(input), .outputs = toModelFields(output)});
+            NES::CreateModelStatement{
+                .name = name, .path = path, .inputs = toModelFields(input), .outputs = toModelFields(output), .batchSize = batchSize});
     }
     return statements;
 }

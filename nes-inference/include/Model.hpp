@@ -16,10 +16,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -226,6 +228,17 @@ struct
     bool operator==(const ModelSchema&) const = default;
 };
 
+/// User-declared settings of a model.
+/// Like the schema, they are catalog-side metadata that every operator using the model sees.
+struct ModelSettings
+{
+    /// Inference batch size of every operator that uses the model; 1 disables batching. Unset currently runs unbatched as
+    /// well, but stays distinct from an explicit 1 so that an adaptive optimizer can later choose the size itself.
+    std::optional<uint64_t> batchSize;
+
+    bool operator==(const ModelSettings&) const = default;
+};
+
 /// A catalog entry: the user-given name and source path together with the
 /// imported model and the validated schema.
 ///
@@ -238,9 +251,15 @@ class RegisteredModel
     std::filesystem::path path;
     ImportedModel imported;
     ModelSchema schema;
+    ModelSettings settings;
 
-    RegisteredModel(std::string name, std::filesystem::path path, ImportedModel importedModel, ModelSchema modelSchema)
-        : name(std::move(name)), path(std::move(path)), imported(std::move(importedModel)), schema(std::move(modelSchema))
+    RegisteredModel(
+        std::string name, std::filesystem::path path, ImportedModel importedModel, ModelSchema modelSchema, ModelSettings modelSettings)
+        : name(std::move(name))
+        , path(std::move(path))
+        , imported(std::move(importedModel))
+        , schema(std::move(modelSchema))
+        , settings(std::move(modelSettings))
     {
     }
 
@@ -248,7 +267,7 @@ class RegisteredModel
     friend struct Unreflector<RegisteredModel>;
 
 public:
-    static RegisteredModel create(std::string name, std::filesystem::path path, ModelSchema schema);
+    static RegisteredModel create(std::string name, std::filesystem::path path, ModelSchema schema, ModelSettings settings = {});
 
     [[nodiscard]] const std::string& getName() const { return name; }
 
@@ -257,6 +276,8 @@ public:
     [[nodiscard]] const ImportedModel& getImported() const { return imported; }
 
     [[nodiscard]] const ModelSchema& getSchema() const { return schema; }
+
+    [[nodiscard]] const ModelSettings& getSettings() const { return settings; }
 
     bool operator==(const RegisteredModel&) const = default;
 };

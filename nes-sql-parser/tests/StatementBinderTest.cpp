@@ -904,6 +904,35 @@ TEST_F(StatementBinderTest, BindCreateModel)
 }
 #endif
 
+TEST_F(StatementBinderTest, BindCreateModelOptions)
+{
+    const std::string prefix = "CREATE MODEL batched ('" + std::string(INFERENCE_TEST_DATA)
+        + "/tiny_dynamic_batch.onnx') INPUT (f1 VARSIZED) OUTPUT (o1 VARSIZED)";
+
+    const auto withoutOptions = binder->parseAndBindSingle(prefix);
+    ASSERT_TRUE(withoutOptions.has_value());
+    EXPECT_FALSE(std::get<CreateModelStatement>(*withoutOptions).batchSize.has_value());
+
+    const auto withBatchSize = binder->parseAndBindSingle(prefix + " SET (8 AS INFERENCE.BATCH_SIZE)");
+    ASSERT_TRUE(withBatchSize.has_value()) << withBatchSize.error().what();
+    EXPECT_EQ(std::get<CreateModelStatement>(*withBatchSize).batchSize, 8);
+
+    const auto lowerCase = binder->parseAndBindSingle(prefix + " SET (1 AS inference.batch_size)");
+    ASSERT_TRUE(lowerCase.has_value());
+    EXPECT_EQ(std::get<CreateModelStatement>(*lowerCase).batchSize, 1);
+
+    for (const auto* const invalid :
+         {" SET (0 AS INFERENCE.BATCH_SIZE)",
+          " SET (-2 AS INFERENCE.BATCH_SIZE)",
+          " SET ('8' AS INFERENCE.BATCH_SIZE)",
+          " SET (2.5 AS INFERENCE.BATCH_SIZE)",
+          " SET (8 AS INFERENCE.BATCHSIZE)",
+          " SET (8 AS SLO.BATCH_SIZE)"})
+    {
+        EXPECT_FALSE(binder->parseAndBindSingle(prefix + invalid).has_value()) << invalid;
+    }
+}
+
 TEST_F(StatementBinderTest, BindCreateModelRejectsBackendClause)
 {
     const std::string modelPath = std::string(INFERENCE_TEST_DATA) + "/tiny_identity.onnx";

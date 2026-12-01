@@ -31,6 +31,7 @@
 
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
+#include <Util/Reflection.hpp>
 
 #include <Model.hpp>
 
@@ -59,6 +60,18 @@ static Schema<UnqualifiedUnboundField, Ordered> singleField(std::string_view nam
 {
     return std::vector{UnqualifiedUnboundField{Identifier::parse(std::string{name}), std::move(type)}}
     | std::ranges::to<Schema<UnqualifiedUnboundField, Ordered>>();
+}
+
+static std::filesystem::path dynamicBatchPath()
+{
+    /// tiny_dynamic_batch.onnx: f32 identity with shape ["batch",100] on each side.
+    return std::filesystem::path(INFERENCE_TEST_DATA) / "tiny_dynamic_batch.onnx";
+}
+
+static ModelSchema varsizedSchema()
+{
+    return ModelSchema{
+        .inputs = singleField("blob_in", dt(DataType::Type::VARSIZED)), .outputs = singleField("blob_out", dt(DataType::Type::VARSIZED))};
 }
 
 static std::filesystem::path identityPath()
@@ -93,6 +106,43 @@ TEST_F(ModelCatalogTest, RegistersModelWithVarsizedSingleFieldOnBothSides)
             .inputs = singleField("blob_in", dt(DataType::Type::VARSIZED)),
             .outputs = singleField("blob_out", dt(DataType::Type::VARSIZED))}));
     EXPECT_TRUE(catalog.hasModel("identity-varsized"));
+}
+
+TEST_F(ModelCatalogTest, KeepsDeclaredBatchSize)
+{
+    ModelCatalog catalog;
+    catalog.registerModel("batched", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 8});
+    catalog.registerModel("default", dynamicBatchPath(), varsizedSchema());
+    EXPECT_EQ(catalog.load("batched").getSettings().batchSize, 8);
+    EXPECT_FALSE(catalog.load("default").getSettings().batchSize.has_value());
+}
+
+TEST_F(ModelCatalogTest, RejectsBatchSizeForModelWithFixedBatch)
+{
+    /// tiny_identity.onnx declares a fixed batch dimension of 1, so it cannot be batched.
+    ModelCatalog catalog;
+    EXPECT_ANY_THROW(catalog.registerModel("fixed", identityPath(), varsizedSchema(), ModelSettings{.batchSize = 8}));
+    EXPECT_FALSE(catalog.hasModel("fixed"));
+    /// Batch size 1 only disables batching, which every model supports.
+    ASSERT_NO_THROW(catalog.registerModel("fixed", identityPath(), varsizedSchema(), ModelSettings{.batchSize = 1}));
+}
+
+TEST_F(ModelCatalogTest, RejectsBatchSizeZero)
+{
+    ModelCatalog catalog;
+    EXPECT_ANY_THROW(catalog.registerModel("zero", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 0}));
+}
+
+TEST_F(ModelCatalogTest, ReflectionKeepsSettings)
+{
+    const ReflectionContext context{};
+    for (const auto settings : {ModelSettings{.batchSize = 8}, ModelSettings{}})
+    {
+        const auto model = RegisteredModel::create("batched", dynamicBatchPath(), varsizedSchema(), settings);
+        const auto roundTripped = context.unreflect<RegisteredModel>(context.reflect(model));
+        EXPECT_EQ(roundTripped.getSettings(), settings);
+        EXPECT_EQ(roundTripped, model);
+    }
 }
 
 /// NOLINTEND(readability-magic-numbers)
