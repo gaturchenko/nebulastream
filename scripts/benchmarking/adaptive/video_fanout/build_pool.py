@@ -4,8 +4,8 @@
 Every frame of the given Waymo sources is preprocessed once (frames.decode_frame) and run through
 the stage-1 model with onnxruntime. The pool keeps the frame and the model's full output, so the
 generator can compute a frame's fan-out (detections passing the query's class and confidence
-filter) for any filter without rerunning the model. The engine's OpenVINO output matched
-onnxruntime exactly on the cascade query, so a frame's indexed count is the fan-out the query sees.
+filter) for any filter without rerunning the model. Stage 1 in the engine gives the same fan-out as
+onnxruntime on every frame (compare_stage1.py), so a frame's indexed count is the fan-out the query sees.
 
 Pool directory layout:
   frames.u8       uint8 [n, 3, H, W], raw, row-major (open with numpy.memmap)

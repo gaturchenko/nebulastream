@@ -32,7 +32,7 @@ that count has been used. Event timestamps are start_timestamp_ms + i * 1000 / f
 Outputs (any combination):
   --log LOG.csv     one row per frame: i, timestamp_ms, phase, target, count, pool_id, clamped
   --csv OUT.csv     the stream as the query's source file: timestamp,base64(f32 frame)
-  --serve PORT      the stream over TCP to a NES TCP source, paced at fps (like replay_frames.py)
+  --serve PORT      the stream over TCP to a NES TCP source, paced at fps
 Without --csv or --serve it only plans the sequence and prints the summary.
 
 Usage: python fanout_generator.py POOL_DIR SCHEDULE.json [--log L.csv] [--csv O.csv | --serve 9100]
