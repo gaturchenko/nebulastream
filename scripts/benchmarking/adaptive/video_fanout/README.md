@@ -23,6 +23,7 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
 | `check_stage2.py` | `write` emits the full two-stage query (no expected rows); `compare` recomputes stage 2 per output row in onnxruntime from the engine's boxes, and checks that several runs (e.g. batch sizes) hold the same rows; `regression` writes `video_fanout_stage2.test` from an output `compare` accepted. |
 | `video_fanout_stage2.test` | The query as a systest with expected rows: stage 1 unbatched, DeiT-tiny in batches of 4, on the 40-frame Bellevue stream `test_stream.csv` (fan-out 0 to 14, 147 vehicles). |
 | `requirements.txt` | Python packages of the scripts. |
+| `reference_labels.py` | Reference detections (YOLO26x at 1280, GPU) for a pool, and stage 1's precision/recall/fan-out error against them. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
 
 ## Data and environment
@@ -32,7 +33,8 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
   1280x720, 30 FPS, 1 h (107,975 frames), with a timestamp burnt into the bottom rows.
 - **`~/data/adaptive-baseline/`** is the systest `--data` directory and holds the video, `model/`
   (`yolo26n_top32.onnx`, `deit_tiny_top1.onnx`, `deit_small_top1.onnx`), `pool/` (see "The pool"), the test stream
-  `test_stream.csv` (94 MB) with its generator log, and `sweep/` with the Waymo sweep results.
+  `test_stream.csv` (94 MB) with its generator log, `sweep/` with the Bellevue sweep (streams included, 376 MB)
+  and `sweep_waymo/` with the Waymo sweep results.
 - **Python:** `requirements.txt` lists the packages the scripts import, at the versions they were run with
   (CPU wheels of torch and torchvision suffice: `--index-url https://download.pytorch.org/whl/cpu`).
   `frames.py` needs `ffmpeg` and `ffprobe` on PATH.
@@ -119,7 +121,7 @@ FROM MODEL_INFERENCE(classify,
 
 ## Stage-2 cost sweep
 
-The results below were measured on the Waymo pool, before the switch to Bellevue; the sweep has not been rerun yet.
+The sweep ran first on the Waymo pool and again on the Bellevue pool; both results are below.
 `prepare` generates the streams from a frame pool (see "The pool"); `run` and `summarize` only need the data
 directory. The results below are kept in `~/data/adaptive-baseline/sweep/` (`results.csv`, the per-k
 `BenchmarkResults_k*.json`, schedules and generator logs; the streams were not kept).
@@ -141,7 +143,32 @@ python -I sweep_stage2.py summarize $D                            # $D/sweep/res
   tiny 50.9 -> 47.0 ms/crop from b=1 to b=8, small 167 -> 160). The batching gain measured earlier (1.67x for tiny at
   b=8) was with 8 OpenVINO threads. TBB threading is planned to return, which will change these numbers.
 
-### First results (2026-12-01, release docker build, laptop i7-14700HX, 40 frames per k, best of 2 rounds)
+### Bellevue (2026-12-01, same setup as the Waymo run below)
+
+Stage-2 time per crop in ms (baseline ~2.2-2.5 s for 40 frames). Results in `~/data/adaptive-baseline/sweep/`.
+
+| DeiT-tiny | b=1 | b=2 | b=4 | b=8 | b=16 |
+|---|---|---|---|---|---|
+| k=1 | 66.8 | 125.0 | 190.9 | 339.7 | 752.0 |
+| k=2 | 61.8 | 61.8 | 97.5 | 184.6 | 385.1 |
+| k=4 | 59.7 | 58.6 | **45.7** | 92.2 | 182.6 |
+| k=8 | 58.5 | 59.8 | 46.4 | **44.6** | 89.2 |
+
+| DeiT-small | b=1 | b=2 | b=4 | b=8 | b=16 |
+|---|---|---|---|---|---|
+| k=1 | 196.2 | 336.5 | 603.5 | 1210.0 | 2456.1 |
+| k=2 | 199.1 | **158.9** | 295.6 | 592.9 | 1265.9 |
+| k=4 | 189.5 | 159.1 | **158.3** | 336.3 | 654.3 |
+| k=8 | 186.8 | **152.4** | 166.1 | 171.6 | 341.7 |
+
+- The same structure as on Waymo: stage-2 time = frames x ceil(k/b) x t(b), padding costs linearly once b > k, and
+  full batches give tiny ~1.3x (b >= 4) and small ~1.2x (b >= 2).
+- All values are ~10% above the Waymo run. Stage 2's cost does not depend on the crops' content (fixed 224x224
+  input), so this is measurement noise of the laptop (another job installed packages during k = 1 and 2), not the
+  dataset; the same goes for small at k = 8, where b = 4 and 8 come out slower than b = 2. Numbers for the paper need
+  more rounds on a quiet machine.
+
+### Waymo (2026-12-01, release docker build, laptop i7-14700HX, 40 frames per k, best of 2 rounds)
 
 Stage-2 time per crop in ms (full query minus the baseline of ~2.2 s, i.e. ~55 ms per frame for stage 1, UNNEST and
 CROP_RESIZE):
@@ -164,7 +191,7 @@ CROP_RESIZE):
   stage-2 time = frames x ceil(k/b) x t(b). Padding dominates as soon as b > k (b=16 at k=8 doubles the cost).
 - With full batches the per-crop cost is tiny 53 (b=1, 2) -> 40.7 ms (b>=4), 1.30x; small 166 -> 140 ms (b>=2), 1.19x.
   The best b is the largest one that the fan-out fills: b = k up to the point where t(b)/b stops falling.
-- Single-core OpenVINO (THREADING=SEQ), so these gains will change once TBB returns. Raw rows: `$D/sweep/results.csv`.
+- Single-core OpenVINO (THREADING=SEQ), so these gains will change once TBB returns. Results in `~/data/adaptive-baseline/sweep_waymo/`.
 
 ## Schedule
 
@@ -217,6 +244,25 @@ python -I build_pool.py $D/pool --model $D/model/yolo26n_top32.onnx \
   low confidence at 480x320; persons are almost absent at 7 a.m.
 - **Earlier Waymo pool** (2026-11-27, deleted 2026-12-01): 4,955 frames from 5 validation segments x 5 cameras,
   center-cropped to 3:2; vehicle fan-out 0-14 with most frames at 0-2. The stage-2 sweep below used it.
+
+## Accuracy against a reference detector (2026-12-01)
+
+No ground truth exists for the videos, so `reference_labels.py detect` runs YOLO26x at imgsz 1280 on the original
+frames of the pool (GPU, ~14 min for 9,000 frames, decoding-bound) and `evaluate` matches stage 1 against it
+(conf > 0.25 both, IoU >= 0.5). Result in `~/data/adaptive-baseline/reference/yolo26x_1280.npz`.
+
+| Class | Stage 1 per frame | Reference per frame | Precision | Recall |
+|---|---|---|---|---|
+| vehicle | 3.9 | 12.5 | 0.86 | 0.27 |
+| person | 0.01 | 1.9 | 0.25 | 0.001 |
+| bicycle | 0 | 0.03 (2.2% of frames, 24 of 300 s) | - | 0 |
+
+- **Stage 1 misses small objects.** Vehicle recall by size (square root of the box area at 480x270): 0.00 below
+  8 px, 0.02 at 8-12, 0.30 at 12-16, 0.53 at 16-24, 0.71 at 24-40 px; 38% of the reference's vehicles are below 12 px.
+  Large vehicles it misses are mostly found below conf 0.25 (median IoU 0.9 with a stage-1 box at conf > 0.05). Boxes
+  align with the reference within 0.5 px, so the coordinate mapping is right.
+- **Persons are everywhere, but tiny:** in 93% of frames, median height 9.5 px at 480x270. Bicycles: median 13.7 px.
+- With the reference at conf > 0.5 vehicle recall is 0.35; with stage 1 at conf > 0.15 it is 0.40 at precision 0.70.
 
 ## Validated
 
