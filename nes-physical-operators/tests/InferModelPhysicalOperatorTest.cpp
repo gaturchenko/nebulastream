@@ -1234,6 +1234,7 @@ TEST_F(InferModelPhysicalOperatorTest, CrossBufferBatchedAffineConcurrent)
     {
         GTEST_SKIP() << "Affine model unavailable in this environment";
     }
+
     struct Config
     {
         size_t threads;
@@ -1241,16 +1242,18 @@ TEST_F(InferModelPhysicalOperatorTest, CrossBufferBatchedAffineConcurrent)
         size_t recordsPerBuffer;
         size_t batchSize;
     };
+
     /// The second configuration starts a new batch every other record, so workers race on replacing the current batch.
     /// The input buffers of a configuration come from the fixture's pool of 200 buffers.
     for (const auto& config : {Config{4, 50, 3, 4}, Config{8, 25, 8, 2}})
     {
-        SCOPED_TRACE(fmt::format(
-            "{} threads, {} buffers per thread, {} records per buffer, batch size {}",
-            config.threads,
-            config.buffersPerThread,
-            config.recordsPerBuffer,
-            config.batchSize));
+        SCOPED_TRACE(
+            fmt::format(
+                "{} threads, {} buffers per thread, {} records per buffer, batch size {}",
+                config.threads,
+                config.buffersPerThread,
+                config.recordsPerBuffer,
+                config.batchSize));
         constexpr size_t numFloats = 100;
         const size_t numThreads = config.threads;
         const size_t buffersPerThread = config.buffersPerThread;
