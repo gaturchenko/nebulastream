@@ -8,11 +8,12 @@ quantized (Conv, MatMul, Gemm); the rest stays f32, in particular stage 1's box 
 of DeiT's attention and output.
 
 Calibration data comes from outside every test range:
-  stage 1  frames of --calib-video (default the 07:08 video) from minute 5 on, one every --calib-every seconds,
-           letterboxed like the pool (frames.video_frames)
-  stage 2  crops of stage2/train (stage2_reference.py, minutes 5-35 of the same video)
-The calibration is from a morning video only; whether int8 accuracy holds at other times of day is the question the
-accuracy experiment answers.
+  stage 1  frames of the --calib-video files (default the 07:08 video) from minute 5 on, one every --calib-every
+           seconds, --calib-count in total split evenly over the videos, letterboxed like the pool
+           (frames.video_frames); the evaluation sets use minutes 35-55
+  stage 2  crops of stage2/train (stage2_reference.py, minutes 5-35 of the 07:08 video)
+With the default, the calibration is from a morning video only; int8's accuracy loss then grows at other times of day
+(README, step 3a), and calibrating on all four videos shows how much of that is avoidable.
 
 After quantizing, a sanity check compares int8 with fp32 in the engine's runtime (engine_runtime.py, OpenVINO with
 the engine's conversion and settings; onnxruntime's int8 differs from it) on held-out data (pool frames, stage2/test
@@ -55,9 +56,11 @@ class Reader(CalibrationDataReader):
 
 
 def stage1_calibration(args):
-    frames = video_frames(args.calib_video, STAGE1_WIDTH, STAGE1_HEIGHT, start_s=300, sample_fps=1 / args.calib_every)
-    for _, (_, frame) in zip(range(args.calib_count), frames):
-        yield to_model_input(frame)[None]
+    per_video = args.calib_count // len(args.calib_video)
+    for video in args.calib_video:
+        frames = video_frames(video, STAGE1_WIDTH, STAGE1_HEIGHT, start_s=300, sample_fps=1 / args.calib_every)
+        for _, (_, frame) in zip(range(per_video), frames):
+            yield to_model_input(frame)[None]
 
 
 def stage2_calibration(args):
@@ -106,8 +109,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("data", type=Path)
     parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
-    parser.add_argument("--calib-video", type=Path,
-                        default=Path.home() / "data/adaptive-baseline/Bellevue_Bellevue_NE8th__2017-09-11_07-08-31.mp4")
+    parser.add_argument("--calib-video", type=Path, nargs="+",
+                        default=[Path.home() / "data/adaptive-baseline/Bellevue_Bellevue_NE8th__2017-09-11_07-08-31.mp4"])
     parser.add_argument("--calib-count", type=int, default=200)
     parser.add_argument("--calib-every", type=float, default=7.0, help="seconds between stage-1 calibration frames")
     parser.add_argument("--method", default="percentile", choices=list(METHODS))

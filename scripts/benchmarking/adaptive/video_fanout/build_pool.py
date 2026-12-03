@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--camera", help="camera name in frames.csv (default: the video's file name)")
     parser.add_argument("--start", type=float, default=0.0, help="first second of the video")
     parser.add_argument("--duration", type=float, default=300.0, help="seconds of video")
+    parser.add_argument("--sample-fps", type=float, help="keep this many frames per second of video (default: all)")
     parser.add_argument("--width", type=int, default=STAGE1_WIDTH)
     parser.add_argument("--height", type=int, default=STAGE1_HEIGHT)
     parser.add_argument("--threads", type=int, default=8, help="onnxruntime intra-op threads")
@@ -65,7 +66,8 @@ def main() -> None:
         pending.clear()
 
     with open(args.out_dir / "frames.u8", "wb") as frames_out:
-        for index, frame in video_frames(args.video, args.width, args.height, args.start, args.duration):
+        for index, frame in video_frames(args.video, args.width, args.height, args.start, args.duration,
+                                         sample_fps=args.sample_fps):
             pending.append((index, frame))
             if len(pending) == args.batch:
                 flush(frames_out)
@@ -81,12 +83,15 @@ def main() -> None:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    meta = dict(height=args.height, width=args.width, k=k, n=len(rows), fps=info["fps"], model=str(args.model),
+    # fps is the pool's frame rate (what a recorded replay strides over), video_fps the video's.
+    fps = args.sample_fps or info["fps"]
+    meta = dict(height=args.height, width=args.width, k=k, n=len(rows), fps=fps, video_fps=info["fps"],
+                sample_fps=args.sample_fps, model=str(args.model),
                 model_sha256=hashlib.sha256(args.model.read_bytes()).hexdigest(),
                 sources=[dict(video=str(args.video), camera=camera, start_s=args.start, duration_s=args.duration,
                               width=info["width"], height=info["height"])])
     (args.out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"pool: {len(rows)} frames of {camera} at {info['fps']:.2f} FPS, K={k}, in {args.out_dir}")
+    print(f"pool: {len(rows)} frames of {camera} at {fps:.2f} FPS, K={k}, in {args.out_dir}")
 
 
 if __name__ == "__main__":

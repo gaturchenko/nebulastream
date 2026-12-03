@@ -18,10 +18,12 @@ sees is from the reference's.
 Usage:
   python reference_labels.py detect POOL_DIR OUT_DIR [--model yolo26x.pt:1280 --model yolo26n.pt:640 ...]
                                 [--conf 0.05 --batch 16]
+  python reference_labels.py engine POOL_DIR MODEL.onnx OUT.npz [--conf 0.05]
   python reference_labels.py evaluate POOL_DIR REF.npz [--candidate CAND.npz] [--stage1-conf 0.25 --ref-conf 0.25 --iou 0.5]
 """
 
 import argparse
+import csv
 import json
 import subprocess
 import sys
@@ -35,11 +37,13 @@ from frames import probe
 GROUPS = {"vehicle": [2, 3, 5, 7], "person": [0], "bicycle": [1]}
 
 
-def full_frames(video: Path, start_s: float, count: int):
+def full_frames(video: Path, start_s: float, count: int, sample_fps: float | None = None):
     info = probe(video)
     w, h = info["width"], info["height"]
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{start_s}", "-i", str(video), "-frames:v", str(count),
-           "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{start_s}", "-i", str(video)]
+    if sample_fps:
+        cmd += ["-vf", f"fps={sample_fps}"]  # the same frames as frames.video_frames(sample_fps=...)
+    cmd += ["-frames:v", str(count), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as ffmpeg:
         while True:
             data = ffmpeg.stdout.read(w * h * 3)
@@ -72,9 +76,10 @@ def detect(args) -> None:
                 m["cls"].append(b.cls.cpu().numpy())
         batch.clear()
 
-    first = round(source["start_s"] * meta["fps"])
+    video_fps = meta.get("video_fps", meta["fps"])
+    first = round(source["start_s"] * video_fps)
     done = 0
-    for frame in full_frames(video, source["start_s"], n):
+    for frame in full_frames(video, source["start_s"], n, meta.get("sample_fps")):
         batch.append(frame)
         if len(batch) == args.batch:
             flush()
@@ -89,7 +94,7 @@ def detect(args) -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     for m in models:
         out = args.output / f"{Path(m['weights']).stem}_{m['imgsz']}.npz"
-        np.savez_compressed(out, position=np.arange(first, first + n), counts=np.array(m["counts"]),
+        np.savez_compressed(out, position=pool_positions(args.pool), counts=np.array(m["counts"]),
                             boxes=np.concatenate(m["boxes"]).astype(np.float32),
                             conf=np.concatenate(m["conf"]).astype(np.float32),
                             cls=np.concatenate(m["cls"]).astype(np.int16),
@@ -97,6 +102,51 @@ def detect(args) -> None:
                                                  video=str(video), coordinates="frame",
                                                  frame_width=source["width"], frame_height=source["height"])))
         print(f"{out}: {n} frames, {sum(m['counts'])} detections above conf {args.conf}")
+
+
+def pool_positions(pool: Path) -> np.ndarray:
+    with open(pool / "frames.csv", newline="") as f:
+        return np.array([int(row["position"]) for row in csv.DictReader(f)])
+
+
+def from_pool(boxes: np.ndarray, meta: dict) -> np.ndarray:
+    """The pool's letterbox -> original-frame pixel boxes (the inverse of to_pool)."""
+    source = meta["sources"][0]
+    scale = min(meta["width"] / source["width"], meta["height"] / source["height"])
+    pad_x = (meta["width"] - round(source["width"] * scale)) // 2
+    pad_y = (meta["height"] - round(source["height"] * scale)) // 2
+    return (boxes - np.array([pad_x, pad_y, pad_x, pad_y], np.float32)) / np.float32(scale)
+
+
+def engine(args) -> None:
+    """A stage-1 model (e.g. the int8 variant) on the pool's frames in the engine's runtime, stored like detect's."""
+    from engine_runtime import EngineModel
+    from frames import to_model_input
+
+    meta = json.loads((args.pool / "meta.json").read_text())
+    frames = np.memmap(args.pool / "frames.u8", np.uint8, "r", shape=(meta["n"], 3, meta["height"], meta["width"]))
+    model = EngineModel(args.model)
+    counts, boxes, conf, cls = [], [], [], []
+    for i in range(meta["n"]):
+        d = model(to_model_input(frames[i])[None])[0]
+        d = d[d[:, 4] > args.conf]
+        counts.append(len(d))
+        boxes.append(from_pool(d[:, :4], meta))
+        conf.append(d[:, 4])
+        cls.append(d[:, 5])
+    source = meta["sources"][0]
+    np.savez_compressed(args.output, position=pool_positions(args.pool), counts=np.array(counts),
+                        boxes=np.concatenate(boxes).astype(np.float32), conf=np.concatenate(conf).astype(np.float32),
+                        cls=np.concatenate(cls).astype(np.int16),
+                        info=json.dumps(dict(weights=str(args.model), imgsz=f"{meta['width']}x{meta['height']}",
+                                             conf=args.conf, runtime="engine", video=source["video"],
+                                             coordinates="frame", frame_width=source["width"],
+                                             frame_height=source["height"])))
+    print(f"{args.output}: {meta['n']} frames, {sum(counts)} detections above conf {args.conf}")
+
+
+def side(boxes: np.ndarray) -> np.ndarray:
+    return np.sqrt(np.clip(boxes[:, 2] - boxes[:, 0], 0, None) * np.clip(boxes[:, 3] - boxes[:, 1], 0, None))
 
 
 def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -161,7 +211,8 @@ def evaluate(args) -> None:
         stage1, name = np.load(args.pool / "detections.npy"), "stage 1 (pool)"
     offsets = ref["offsets"]
     print(f"reference {info['weights']} at imgsz {info['imgsz']} (conf > {args.ref_conf}) vs {name} "
-          f"(conf > {args.stage1_conf}), IoU >= {args.iou}, {len(stage1)} frames")
+          f"(conf > {args.stage1_conf}), IoU >= {args.iou}, {len(stage1)} frames"
+          + (f", boxes with side >= {args.min_side} px" if args.min_side else ""))
     for group, classes in GROUPS.items():
         tp = n_pred = n_ref = 0
         fanout_pred, fanout_ref = [], []
@@ -170,8 +221,13 @@ def evaluate(args) -> None:
             keep = (d[:, 4] > args.stage1_conf) & np.isin(d[:, 5], classes)
             lo, hi = offsets[i], offsets[i + 1]
             r = (ref["conf"][lo:hi] > args.ref_conf) & np.isin(ref["cls"][lo:hi], classes)
-            pred, ref_boxes = d[keep, :4], ref["boxes"][lo:hi][r]
-            tp += match(pred, d[keep, 4], ref_boxes, args.iou)
+            pred, pred_conf, ref_boxes = d[keep, :4], d[keep, 4], ref["boxes"][lo:hi][r]
+            if args.min_side:
+                # Only objects big enough to matter (square root of the box area in the pool's letterbox), on both
+                # sides, so a box near the bar is neither a miss nor a false positive because of the bar alone.
+                big = side(pred) >= args.min_side
+                pred, pred_conf, ref_boxes = pred[big], pred_conf[big], ref_boxes[side(ref_boxes) >= args.min_side]
+            tp += match(pred, pred_conf, ref_boxes, args.iou)
             n_pred, n_ref = n_pred + len(pred), n_ref + len(ref_boxes)
             fanout_pred.append(len(pred))
             fanout_ref.append(len(ref_boxes))
@@ -192,6 +248,11 @@ def main() -> None:
     d.add_argument("--model", action="append", help="WEIGHTS:IMGSZ, repeatable (default yolo26x.pt:1280)")
     d.add_argument("--conf", type=float, default=0.05)
     d.add_argument("--batch", type=int, default=16)
+    g = commands.add_parser("engine")
+    g.add_argument("pool", type=Path)
+    g.add_argument("model", type=Path, help="stage-1 ONNX model, e.g. DATA/model/yolo26n_640x384_top32_int8.onnx")
+    g.add_argument("output", type=Path)
+    g.add_argument("--conf", type=float, default=0.05)
     e = commands.add_parser("evaluate")
     e.add_argument("pool", type=Path)
     e.add_argument("reference", type=Path)
@@ -199,8 +260,9 @@ def main() -> None:
     e.add_argument("--stage1-conf", type=float, default=0.25)
     e.add_argument("--ref-conf", type=float, default=0.25)
     e.add_argument("--iou", type=float, default=0.5)
+    e.add_argument("--min-side", type=float, default=0, help="only boxes with sqrt(area) >= this, in pool pixels")
     args = parser.parse_args()
-    {"detect": detect, "evaluate": evaluate}[args.command](args)
+    {"detect": detect, "engine": engine, "evaluate": evaluate}[args.command](args)
 
 
 if __name__ == "__main__":
