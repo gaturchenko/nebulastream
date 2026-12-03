@@ -63,7 +63,8 @@ std::filesystem::path fixedBatchPath()
 
 TEST(RegisteredModelTest, KeepsDeclaredBatchSize)
 {
-    EXPECT_EQ(RegisteredModel::create("batched", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 8}).getSettings().batchSize, 8);
+    EXPECT_EQ(
+        RegisteredModel::create("batched", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 8}).getSettings().batchSize, 8);
     EXPECT_FALSE(RegisteredModel::create("default", dynamicBatchPath(), varsizedSchema()).getSettings().batchSize.has_value());
 }
 

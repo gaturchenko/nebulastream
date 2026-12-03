@@ -87,7 +87,8 @@ void BatchInferenceOperatorHandler::setup(const uint64_t numberOfWorkerThreads)
     }
 }
 
-BatchInferenceOperatorHandler::WorkerState& BatchInferenceOperatorHandler::stateOf(const WorkerThreadId worker, const bool requireReservation)
+BatchInferenceOperatorHandler::WorkerState&
+BatchInferenceOperatorHandler::stateOf(const WorkerThreadId worker, const bool requireReservation)
 {
     const auto workerIndex = worker.getRawValue();
     INVARIANT(workerIndex < workers.size(), "Worker {} is not one of the {} workers the handler was set up for", worker, workers.size());
