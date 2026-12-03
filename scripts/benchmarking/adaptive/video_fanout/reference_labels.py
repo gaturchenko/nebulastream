@@ -4,19 +4,21 @@
 There is no ground truth for the Bellevue videos, so accuracy means agreement with a reference model: an expensive
 detector run offline at full resolution, as in NoScope, Chameleon or VideoStorm. Its boxes count as ground truth.
 
-`detect` runs the reference detector (default YOLO26x at imgsz 1280, on the GPU) on the original 1280x720 frames of
-the pool's video range, and stores every detection above --conf in the pool's coordinates (the 480x320 letterbox of
-frames.py), so they compare directly with stage 1:
-  OUT.npz  position (frame index in the video) [n], counts [n], boxes [m, 4] x1 y1 x2 y2, conf [m], cls [m]
+`detect` runs one or more detectors (--model WEIGHTS:IMGSZ, default the reference YOLO26x at imgsz 1280, on the GPU)
+on the original 1280x720 frames of the pool's video range, decoding each frame once for all of them, and stores every
+detection above --conf in the original frame's pixel coordinates, so the labels stay valid when the stage-1 input size
+changes; `evaluate` maps them into the pool's letterbox (frames.py) to compare them with stage 1. Other models than the reference are candidates for stage 1 (model size, input size).
+  OUT_DIR/<weights stem>_<imgsz>.npz  position (frame index in the video) [n], counts [n], boxes [m, 4] x1 y1 x2 y2, conf [m], cls [m]
   (the detections of frame i are boxes[offsets[i]:offsets[i+1]], offsets = [0, cumsum(counts)])
 
-`evaluate` matches stage 1's detections (pool/detections.npy) against the reference per frame and class group
+`evaluate` matches stage 1's detections (pool/detections.npy, or a candidate's .npz) against the reference per frame and class group
 (greedy by confidence, IoU >= --iou) and reports precision, recall and the fan-out error, i.e. how far the load stage 2
 sees is from the reference's.
 
 Usage:
-  python reference_labels.py detect POOL_DIR OUT.npz [--weights yolo26x.pt --imgsz 1280 --conf 0.05 --batch 16]
-  python reference_labels.py evaluate POOL_DIR REF.npz [--stage1-conf 0.25 --ref-conf 0.25 --iou 0.5]
+  python reference_labels.py detect POOL_DIR OUT_DIR [--model yolo26x.pt:1280 --model yolo26n.pt:640 ...]
+                                [--conf 0.05 --batch 16]
+  python reference_labels.py evaluate POOL_DIR REF.npz [--candidate CAND.npz] [--stage1-conf 0.25 --ref-conf 0.25 --iou 0.5]
 """
 
 import argparse
@@ -52,42 +54,49 @@ def detect(args) -> None:
     meta = json.loads((args.pool / "meta.json").read_text())
     source = meta["sources"][0]
     video, n = Path(source["video"]), meta["n"]
-    # The pool's letterbox: scale to fit, centered padding (frames.letterbox_filter).
-    scale = min(meta["width"] / source["width"], meta["height"] / source["height"])
-    pad_x = (meta["width"] - round(source["width"] * scale)) // 2
-    pad_y = (meta["height"] - round(source["height"] * scale)) // 2
-    offset = np.array([pad_x, pad_y, pad_x, pad_y], np.float32)
-
-    model = YOLO(args.weights)
-    counts, boxes, confs, classes, batch = [], [], [], [], []
+    models = []
+    for spec in args.model or ["yolo26x.pt:1280"]:
+        weights, imgsz = spec.rsplit(":", 1)
+        models.append(dict(weights=weights, imgsz=int(imgsz), yolo=YOLO(weights), counts=[], boxes=[], conf=[], cls=[]))
+    batch = []
 
     def flush() -> None:
-        # ultralytics reads numpy images as BGR.
-        for result in model.predict([f[..., ::-1] for f in batch], imgsz=args.imgsz, conf=args.conf, max_det=300,
-                                    verbose=False, half=False):
-            b = result.boxes
-            counts.append(len(b))
-            boxes.append(b.xyxy.cpu().numpy() * scale + offset)
-            confs.append(b.conf.cpu().numpy())
-            classes.append(b.cls.cpu().numpy())
+        for m in models:
+            # ultralytics reads numpy images as BGR, and returns boxes in the original frame's coordinates.
+            for result in m["yolo"].predict([f[..., ::-1] for f in batch], imgsz=m["imgsz"], conf=args.conf,
+                                            max_det=300, verbose=False, half=False):
+                b = result.boxes
+                m["counts"].append(len(b))
+                m["boxes"].append(b.xyxy.cpu().numpy())
+                m["conf"].append(b.conf.cpu().numpy())
+                m["cls"].append(b.cls.cpu().numpy())
         batch.clear()
 
     first = round(source["start_s"] * meta["fps"])
+    done = 0
     for frame in full_frames(video, source["start_s"], n):
         batch.append(frame)
         if len(batch) == args.batch:
             flush()
-            if len(counts) % 1000 < args.batch:
-                print(f"{len(counts)} frames", flush=True)
+            done += args.batch
+            if done % 1000 < args.batch:
+                print(f"{done} frames", flush=True)
     if batch:
+        done += len(batch)
         flush()
-    if len(counts) != n:
-        raise SystemExit(f"decoded {len(counts)} frames, the pool has {n}")
-    np.savez_compressed(args.output, position=np.arange(first, first + n), counts=np.array(counts),
-                        boxes=np.concatenate(boxes).astype(np.float32), conf=np.concatenate(confs).astype(np.float32),
-                        cls=np.concatenate(classes).astype(np.int16),
-                        info=json.dumps(dict(weights=args.weights, imgsz=args.imgsz, conf=args.conf, video=str(video))))
-    print(f"{args.output}: {n} frames, {sum(counts)} detections above conf {args.conf}")
+    if done != n:
+        raise SystemExit(f"decoded {done} frames, the pool has {n}")
+    args.output.mkdir(parents=True, exist_ok=True)
+    for m in models:
+        out = args.output / f"{Path(m['weights']).stem}_{m['imgsz']}.npz"
+        np.savez_compressed(out, position=np.arange(first, first + n), counts=np.array(m["counts"]),
+                            boxes=np.concatenate(m["boxes"]).astype(np.float32),
+                            conf=np.concatenate(m["conf"]).astype(np.float32),
+                            cls=np.concatenate(m["cls"]).astype(np.int16),
+                            info=json.dumps(dict(weights=m["weights"], imgsz=m["imgsz"], conf=args.conf,
+                                                 video=str(video), coordinates="frame",
+                                                 frame_width=source["width"], frame_height=source["height"])))
+        print(f"{out}: {n} frames, {sum(m['counts'])} detections above conf {args.conf}")
 
 
 def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -114,13 +123,44 @@ def match(pred: np.ndarray, pred_conf: np.ndarray, ref: np.ndarray, threshold: f
     return matched
 
 
+def to_pool(boxes: np.ndarray, meta: dict) -> np.ndarray:
+    """Original-frame pixel boxes -> the pool's letterbox (frames.letterbox_filter: scale to fit, centered padding)."""
+    source = meta["sources"][0]
+    scale = min(meta["width"] / source["width"], meta["height"] / source["height"])
+    pad_x = (meta["width"] - round(source["width"] * scale)) // 2
+    pad_y = (meta["height"] - round(source["height"] * scale)) // 2
+    return boxes * scale + np.array([pad_x, pad_y, pad_x, pad_y], np.float32)
+
+
+def load_detections(path: Path, meta: dict | None = None) -> dict:
+    """A detect output, with its boxes mapped into the pool's letterbox if meta (the pool's meta.json) is given."""
+    with np.load(path) as npz:  # an NpzFile decompresses an array on every access: load each once
+        d = {key: npz[key] for key in npz.files}
+    d["offsets"] = np.concatenate([[0], np.cumsum(d["counts"])])
+    if meta is not None:
+        d["boxes"] = to_pool(d["boxes"], meta)
+    return d
+
+
+def frame_rows(d: dict, i: int) -> np.ndarray:
+    """Frame i of a detections .npz as rows x1, y1, x2, y2, conf, cls (the layout of pool/detections.npy)."""
+    lo, hi = d["offsets"][i], d["offsets"][i + 1]
+    return np.column_stack([d["boxes"][lo:hi], d["conf"][lo:hi], d["cls"][lo:hi]])
+
+
 def evaluate(args) -> None:
-    stage1 = np.load(args.pool / "detections.npy")
-    with np.load(args.reference) as npz:  # an NpzFile decompresses an array on every access: load each once
-        ref = {key: npz[key] for key in npz.files}
-    offsets = np.concatenate([[0], np.cumsum(ref["counts"])])
+    meta = json.loads((args.pool / "meta.json").read_text())
+    ref = load_detections(args.reference, meta)
     info = json.loads(str(ref["info"]))
-    print(f"reference {info['weights']} at imgsz {info['imgsz']} (conf > {args.ref_conf}) vs stage 1 "
+    if args.candidate:
+        cand = load_detections(args.candidate, meta)
+        stage1 = [frame_rows(cand, i) for i in range(len(cand["counts"]))]
+        cinfo = json.loads(str(cand["info"]))
+        name = f"{cinfo['weights']} at imgsz {cinfo['imgsz']}"
+    else:
+        stage1, name = np.load(args.pool / "detections.npy"), "stage 1 (pool)"
+    offsets = ref["offsets"]
+    print(f"reference {info['weights']} at imgsz {info['imgsz']} (conf > {args.ref_conf}) vs {name} "
           f"(conf > {args.stage1_conf}), IoU >= {args.iou}, {len(stage1)} frames")
     for group, classes in GROUPS.items():
         tp = n_pred = n_ref = 0
@@ -148,14 +188,14 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     d = commands.add_parser("detect")
     d.add_argument("pool", type=Path)
-    d.add_argument("output", type=Path)
-    d.add_argument("--weights", default="yolo26x.pt")
-    d.add_argument("--imgsz", type=int, default=1280)
+    d.add_argument("output", type=Path, help="directory for one .npz per model")
+    d.add_argument("--model", action="append", help="WEIGHTS:IMGSZ, repeatable (default yolo26x.pt:1280)")
     d.add_argument("--conf", type=float, default=0.05)
     d.add_argument("--batch", type=int, default=16)
     e = commands.add_parser("evaluate")
     e.add_argument("pool", type=Path)
     e.add_argument("reference", type=Path)
+    e.add_argument("--candidate", type=Path, help="evaluate this detect output instead of the pool's stage 1")
     e.add_argument("--stage1-conf", type=float, default=0.25)
     e.add_argument("--ref-conf", type=float, default=0.25)
     e.add_argument("--iou", type=float, default=0.5)

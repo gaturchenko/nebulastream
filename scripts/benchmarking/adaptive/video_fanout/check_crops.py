@@ -11,7 +11,7 @@ isolates CROP_RESIZE from OpenVINO/onnxruntime noise in stage 1.
 Usage:
   python check_crops.py write OUT.test --frames STREAM.csv [--size 224 --classes 2 3 5 7 --conf 0.25]
   python check_crops.py compare STREAM.csv SINK_OUTPUT.csv [--size 224 --atol 1e-4]
-STREAM.csv (fanout_generator.py --csv) and model/yolo26n_top32.onnx must be in systest's --data directory.
+STREAM.csv (fanout_generator.py --csv) and model/yolo26n_640x384_top32.onnx must be in systest's --data directory.
 """
 
 import argparse
@@ -22,7 +22,10 @@ from pathlib import Path
 
 import numpy as np
 
-HEIGHT, WIDTH = 320, 480
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # frames.py, also under python -I
+from frames import STAGE1_HEIGHT, STAGE1_WIDTH
+
+HEIGHT, WIDTH = STAGE1_HEIGHT, STAGE1_WIDTH
 
 TEMPLATE = """\
 # name: {name}
@@ -34,7 +37,7 @@ CREATE LOGICAL SOURCE camera(timestamp UINT64 NOT NULL, frameBase64 VARSIZED NOT
 CREATE PHYSICAL SOURCE FOR camera TYPE File;
 ATTACH FILE {frames}
 
-CREATE MODEL detect ('model/yolo26n_top32.onnx')
+CREATE MODEL detect ('model/yolo26n_640x384_top32.onnx')
 INPUT (frame VARSIZED)
 OUTPUT (detections VARSIZED);
 

@@ -4,7 +4,10 @@
 Every query runs on one worker with one worker thread (topology single-node-1thread.yaml), so the pipelines of a query
 run one after another and its time is the sum of its stages. Each fan-out level gets one test file with
   - a baseline: stage 1 + UNNEST + filter + CROP_RESIZE, without stage 2;
-  - the full query for every (model, b), with stage 1 pinned to batch size 1.
+  - the full query for every (model, b), with stage 1 pinned to batch size 1;
+  - with --stage1 fp32 int8, a stage-1-only query per precision (stage 1 and FROM_BASE64, one row per frame), whose
+    rows do not depend on what stage 1 detects, so stage 1 in int8 can be timed although it finds other vehicles.
+Models (--models) include the int8 variants (quantize_models.py), e.g. --models tiny tiny_int8 small small_int8.
 The stage-2 cost is the full query's time minus the baseline's. systest's benchmark mode (-b) measures each query's
 execution and keeps the best of --rounds rounds. It only measures passing queries, so the sinks emit one row per
 detection (timestamp only) and the expected rows follow from the generator log; correctness of the labels themselves
@@ -14,6 +17,7 @@ Steps (DATA is the fan-out data directory, the systest --data directory):
   python sweep_stage2.py prepare DATA --ks 1 2 4 8 --frames 100        # streams + tests in DATA/sweep/
   python sweep_stage2.py run DATA --build cmake-build-release-docker --rounds 3
   python sweep_stage2.py summarize DATA                                # DATA/sweep/results.csv + table
+All steps take --dir NAME (default sweep) for the sweep's directory under DATA.
 """
 
 import argparse
@@ -23,8 +27,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # frames.py, also under python -I
+from frames import STAGE1_HEIGHT, STAGE1_MODEL, STAGE1_WIDTH
+
 HERE = Path(__file__).resolve().parent
-HEIGHT, WIDTH, SIZE = 320, 480, 224
+HEIGHT, WIDTH, SIZE = STAGE1_HEIGHT, STAGE1_WIDTH, 224
 CLASSES, CONF = [2, 3, 5, 7], 0.25
 
 HEADER = """\
@@ -37,11 +44,11 @@ CREATE LOGICAL SOURCE camera(timestamp UINT64 NOT NULL, frameBase64 VARSIZED NOT
 CREATE PHYSICAL SOURCE FOR camera TYPE File;
 ATTACH FILE {stream}
 
-CREATE MODEL detect ('model/yolo26n_top32.onnx')
+CREATE MODEL detect ('{stage1_model}')
 INPUT (frame VARSIZED)
 OUTPUT (detections VARSIZED)
 SET (1 AS INFERENCE.BATCH_SIZE);
-
+{stage1_int8}
 CREATE SINK objects(TIMESTAMP UINT64 NOT NULL) TYPE File;
 """
 
@@ -66,6 +73,21 @@ INTO objects;
 ----
 """
 
+STAGE1_INT8 = """
+CREATE MODEL detect_int8 ('{path}')
+INPUT (frame VARSIZED)
+OUTPUT (detections VARSIZED)
+SET (1 AS INFERENCE.BATCH_SIZE);
+"""
+
+STAGE1_ONLY = """
+# stage 1 only, {precision}
+SELECT timestamp FROM MODEL_INFERENCE({name}, (SELECT timestamp, FROM_BASE64(frameBase64) AS frame FROM camera))
+WHERE CHAR_LENGTH(detections) > UINT32(0)
+INTO objects;
+----
+"""
+
 FULL = """
 # {model} b={b}
 SELECT timestamp FROM MODEL_INFERENCE({name}, ({crops})) WHERE prob >= FLOAT32(0)
@@ -73,17 +95,24 @@ INTO objects;
 ----
 """
 
-MODELS = {"tiny": "model/deit_tiny_top1.onnx", "small": "model/deit_small_top1.onnx"}
+MODELS = {"tiny": "model/deit_tiny_vehicle5.onnx", "small": "model/deit_small_vehicle5.onnx",
+          "tiny_int8": "model/deit_tiny_vehicle5_int8.onnx", "small_int8": "model/deit_small_vehicle5_int8.onnx",
+          "tiny_imagenet": "model/deit_tiny_top1.onnx", "small_imagenet": "model/deit_small_top1.onnx"}
 
 
-def sweep_dir(data: Path) -> Path:
-    return data / "sweep"
+def int8_path(path: str) -> str:
+    return path.removesuffix(".onnx") + "_int8.onnx"
+
+
+def sweep_dir(args) -> Path:
+    return args.data / args.dir
 
 
 def prepare(args) -> None:
-    out = sweep_dir(args.data)
+    out = sweep_dir(args)
     out.mkdir(exist_ok=True)
-    plan = {"frames": args.frames, "ks": args.ks, "batches": args.batches, "models": args.models, "tests": []}
+    plan = {"frames": args.frames, "ks": args.ks, "batches": args.batches, "models": args.models,
+            "stage1": args.stage1, "tests": []}
     for k in args.ks:
         schedule = out / f"const_k{k}.json"
         schedule.write_text(json.dumps({
@@ -99,11 +128,17 @@ def prepare(args) -> None:
         expected = "".join(f"{e['timestamp_ms']}\n" * k for e in entries)
 
         queries = [{"kind": "baseline"}]
-        text = HEADER.format(name=f"sweep_k{k}.test", k=k, frames=len(entries), stream=f"sweep/{stream.name}")
+        text = HEADER.format(name=f"sweep_k{k}.test", k=k, frames=len(entries), stream=f"{args.dir}/{stream.name}",
+                             stage1_model=STAGE1_MODEL,
+                             stage1_int8=STAGE1_INT8.format(path=int8_path(STAGE1_MODEL)) if "int8" in args.stage1 else "")
         for model in args.models:
             for b in args.batches:
                 text += MODEL.format(name=f"classify_{model}_b{b}", path=MODELS[model], b=b)
         text += BASELINE + expected
+        for precision in args.stage1:
+            name = "detect" if precision == "fp32" else "detect_int8"
+            text += STAGE1_ONLY.format(precision=precision, name=name) + "".join(f"{e['timestamp_ms']}\n" for e in entries)
+            queries.append({"kind": "stage1", "model": f"yolo_{precision}"})
         for model in args.models:
             for b in args.batches:
                 text += FULL.format(model=model, b=b, name=f"classify_{model}_b{b}", crops=CROPS) + expected
@@ -116,7 +151,7 @@ def prepare(args) -> None:
 
 
 def run(args) -> None:
-    out = sweep_dir(args.data)
+    out = sweep_dir(args)
     plan = json.loads((out / "plan.json").read_text())
     repo = HERE.parents[3]
     topology = HERE / "single-node-1thread.yaml"
@@ -145,7 +180,7 @@ def _id(flag: str) -> str:
 
 
 def summarize(args) -> None:
-    out = sweep_dir(args.data)
+    out = sweep_dir(args)
     plan = json.loads((out / "plan.json").read_text())
     rows = []
     for entry in plan["tests"]:
@@ -166,21 +201,25 @@ def summarize(args) -> None:
             if query["kind"] == "stage2" and t is not None and baseline is not None:
                 row["stage2_s"] = t - baseline
                 row["stage2_ms_per_crop"] = 1000 * (t - baseline) / crops if crops else None
+            if query["kind"] in ("baseline", "stage1") and t is not None:
+                row["ms_per_frame"] = 1000 * t / entry["frames"]
             rows.append(row)
-    fields = ["k", "frames", "crops", "kind", "model", "b", "time_s", "stage2_s", "stage2_ms_per_crop"]
+    fields = ["k", "frames", "crops", "kind", "model", "b", "time_s", "ms_per_frame", "stage2_s", "stage2_ms_per_crop"]
     with open(out / "results.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fields)
         writer.writeheader()
         writer.writerows(rows)
     print(f"{out / 'results.csv'}\n")
-    print(f"{'k':>3} {'model':>6} {'b':>3} {'time s':>8} {'stage2 s':>9} {'ms/crop':>8} {'vs b=1':>7}")
+    print(f"{'k':>3} {'model':>12} {'b':>3} {'time s':>8} {'stage2 s':>9} {'ms/crop':>8} {'vs b=1':>7}")
     for row in rows:
-        if row["kind"] == "baseline":
-            print(f"{row['k']:>3} {'-':>6} {'-':>3} {row['time_s'] or float('nan'):>8.2f}")
+        if row["kind"] in ("baseline", "stage1"):
+            label = "baseline" if row["kind"] == "baseline" else row["model"]
+            print(f"{row['k']:>3} {label:>12} {'-':>3} {row['time_s'] or float('nan'):>8.2f}   "
+                  f"({row.get('ms_per_frame') or float('nan'):.1f} ms per frame)")
             continue
         ref = next((r for r in rows if r["k"] == row["k"] and r["model"] == row["model"] and r["b"] == 1), None)
         speedup = ref["stage2_s"] / row["stage2_s"] if ref and ref.get("stage2_s") and row.get("stage2_s") else float("nan")
-        print(f"{row['k']:>3} {row['model']:>6} {row['b']:>3} {row['time_s'] or float('nan'):>8.2f} "
+        print(f"{row['k']:>3} {row['model']:>12} {row['b']:>3} {row['time_s'] or float('nan'):>8.2f} "
               f"{row.get('stage2_s', float('nan')):>9.2f} {row.get('stage2_ms_per_crop') or float('nan'):>8.2f} {speedup:>6.2f}x")
 
 
@@ -193,6 +232,8 @@ def main() -> None:
     p.add_argument("--frames", type=int, default=100)
     p.add_argument("--batches", type=int, nargs="+", default=[1, 2, 4, 8, 16])
     p.add_argument("--models", nargs="+", default=["tiny", "small"], choices=sorted(MODELS))
+    p.add_argument("--stage1", nargs="*", default=[], choices=["fp32", "int8"],
+                   help="add a stage-1-only query per precision")
     p.add_argument("--force", action="store_true", help="regenerate existing streams")
     r = commands.add_parser("run")
     r.add_argument("data", type=Path)
@@ -201,6 +242,8 @@ def main() -> None:
     r.add_argument("--only-k", type=int, nargs="+")
     s = commands.add_parser("summarize")
     s.add_argument("data", type=Path)
+    for sub in (p, r, s):
+        sub.add_argument("--dir", default="sweep", help="the sweep's directory under DATA")
     args = parser.parse_args()
     {"prepare": prepare, "run": run, "summarize": summarize}[args.command](args)
 

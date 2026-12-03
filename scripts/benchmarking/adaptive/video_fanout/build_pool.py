@@ -13,9 +13,9 @@ Pool directory layout:
   frames.csv      id, source, camera, segment, timestamp_us, position (frame index within the video)
   meta.json       H, W, K, n, fps, model path + sha256, sources
 
-A pool frame takes 450 KB at 480x320: five minutes of 30 FPS video are 9,000 frames, 4.1 GB.
+A pool frame takes 737 KB at 640x384: five minutes of 30 FPS video are 9,000 frames, 6.6 GB.
 
-Usage: python build_pool.py OUT_DIR --model yolo26n_top32.onnx --video V.mp4 [--camera NAME] [--start 0 --duration 300]
+Usage: python build_pool.py OUT_DIR --model model/yolo26n_640x384_top32.onnx --video V.mp4 [--camera NAME] [--start 0 --duration 300]
 """
 
 import argparse
@@ -29,7 +29,7 @@ import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # frames.py, also under python -I
-from frames import probe, to_model_input, video_frames
+from frames import STAGE1_HEIGHT, STAGE1_WIDTH, probe, to_model_input, video_frames
 
 
 def main() -> None:
@@ -40,8 +40,8 @@ def main() -> None:
     parser.add_argument("--camera", help="camera name in frames.csv (default: the video's file name)")
     parser.add_argument("--start", type=float, default=0.0, help="first second of the video")
     parser.add_argument("--duration", type=float, default=300.0, help="seconds of video")
-    parser.add_argument("--width", type=int, default=480)
-    parser.add_argument("--height", type=int, default=320)
+    parser.add_argument("--width", type=int, default=STAGE1_WIDTH)
+    parser.add_argument("--height", type=int, default=STAGE1_HEIGHT)
     parser.add_argument("--threads", type=int, default=8, help="onnxruntime intra-op threads")
     parser.add_argument("--batch", type=int, default=8, help="frames per onnxruntime call")
     args = parser.parse_args()
