@@ -8,7 +8,7 @@ detections in descending confidence, cut to the first K; the query unnests them 
 that pass its class and confidence filter. NES takes the output as one VARSIZED field
 (K * 6 * 4 bytes). Only the batch dimension is dynamic.
 
-Usage: python export_stage1.py OUT.onnx [--k 32 --height 320 --width 480 --weights yolo26n.pt]
+Usage: python export_stage1.py OUT.onnx [--k 32 --height 384 --width 640 --weights yolo26n.pt]
 """
 
 import argparse
@@ -35,8 +35,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output")
     parser.add_argument("--k", type=int, default=32)
-    parser.add_argument("--height", type=int, default=320)
-    parser.add_argument("--width", type=int, default=480)
+    parser.add_argument("--height", type=int, default=384)
+    parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--weights", default="yolo26n.pt")
     args = parser.parse_args()
 

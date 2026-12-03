@@ -33,7 +33,10 @@ from pathlib import Path
 
 import numpy as np
 
-HEIGHT, WIDTH, SIZE = 320, 480, 224
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # frames.py, also under python -I
+from frames import STAGE1_HEIGHT, STAGE1_WIDTH
+
+HEIGHT, WIDTH, SIZE = STAGE1_HEIGHT, STAGE1_WIDTH, 224
 
 TEMPLATE = """\
 # name: {name}
@@ -46,7 +49,7 @@ CREATE LOGICAL SOURCE camera(timestamp UINT64 NOT NULL, frameBase64 VARSIZED NOT
 CREATE PHYSICAL SOURCE FOR camera TYPE File;
 ATTACH FILE {frames}
 
-CREATE MODEL detect ('model/yolo26n_top32.onnx')
+CREATE MODEL detect ('model/yolo26n_640x384_top32.onnx')
 INPUT (frame VARSIZED)
 OUTPUT (detections VARSIZED){detect_options};
 
@@ -85,7 +88,7 @@ CREATE LOGICAL SOURCE camera(timestamp UINT64 NOT NULL, frameBase64 VARSIZED NOT
 CREATE PHYSICAL SOURCE FOR camera TYPE File;
 ATTACH FILE {frames}
 
-CREATE MODEL detect ('model/yolo26n_top32.onnx')
+CREATE MODEL detect ('model/yolo26n_640x384_top32.onnx')
 INPUT (frame VARSIZED)
 OUTPUT (detections VARSIZED){detect_options};
 
@@ -194,19 +197,26 @@ def compare(args) -> None:
             for t, box, _, _ in rows
         ]
     ).numpy()
-    session = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
-    expected = np.concatenate([session.run(None, {"crops": crops[i : i + 16]})[0] for i in range(0, len(crops), 16)])
+    runtime = f"the engine runtime (b={args.engine_batch})" if args.engine_batch else "onnxruntime"
+    if args.engine_batch:
+        # The engine's runtime at the operator's batch size: needed for int8 models (engine_runtime.py).
+        from engine_runtime import EngineModel
+
+        expected = EngineModel(args.model, batch=args.engine_batch).run(crops)
+    else:
+        session = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
+        expected = np.concatenate([session.run(None, {"crops": crops[i : i + 16]})[0] for i in range(0, len(crops), 16)])
 
     labels = np.array([r[2] for r in rows])
     probs = np.array([r[3] for r in rows])
     mismatched = np.flatnonzero(labels != expected[:, 0].astype(int))
     prob_diff = np.abs(probs - expected[:, 1])
     print(
-        f"{len(rows)} rows from {len({r[0] for r in rows})} frames: {len(mismatched)} labels differ from onnxruntime, "
+        f"{len(rows)} rows from {len({r[0] for r in rows})} frames: {len(mismatched)} labels differ from {runtime}, "
         f"max probability difference {prob_diff.max():.2g}"
     )
     for i in mismatched[:10]:
-        print(f"  t={rows[i][0]} box={rows[i][1]}: engine {labels[i]} ({probs[i]:.3f}), onnxruntime "
+        print(f"  t={rows[i][0]} box={rows[i][1]}: engine {labels[i]} ({probs[i]:.3f}), {runtime} "
               f"{int(expected[i, 0])} ({expected[i, 1]:.3f})")
     # A label may only flip where the top two classes are within the numeric noise of each other.
     if len(rows) == 0 or prob_diff[labels == expected[:, 0].astype(int)].max(initial=0) > args.atol or len(mismatched) > 0:
@@ -238,6 +248,8 @@ def main() -> None:
     c.add_argument("model", type=Path)
     c.add_argument("actual", type=Path, nargs="+")
     c.add_argument("--atol", type=float, default=1e-3)
+    c.add_argument("--engine-batch", type=int, help="recompute with the engine's runtime (OpenVINO) at this batch size, "
+                   "not onnxruntime; required for int8 models")
     args = parser.parse_args()
     {"write": write, "compare": compare, "regression": regression}[args.command](args)
 
