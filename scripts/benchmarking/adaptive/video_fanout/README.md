@@ -6,6 +6,52 @@ second inference operator is the stage-1 **fan-out** (objects per frame) times t
 The full two-stage query runs in NES (see below). This directory holds the
 data side, real frames resampled so that the fan-out follows an experiment's schedule, and the stage-1 check.
 
+## What we have learned for the optimizer (2026-12-03)
+
+The evidence is in the sections below (stage-2 sweep, accuracy, precision knob steps 1-5). Scope: one query, one
+camera (four times of day), the x86 laptop, and model timings on the Raspberry Pi 4; stage-2 weights are interim.
+
+**Overload is predictable.**
+- A one-thread cost profile predicts multi-thread capacity within ~10% (1-8 threads): capacity ~ threads / (per-frame
+  base cost + fan-out x stage-2 cost per crop). Whether a configuration keeps up at a rate can be computed.
+- The load signal is cheap: stage-2 load = frame rate x fan-out. The fan-out swings 0-18 within seconds (traffic
+  lights) and its mean differs by hour (~1 at night, ~12 at noon); the engine observes it as UNNEST's output rows.
+
+**What a knob buys depends on the fan-out and the hardware.**
+- Batching only pays when the fan-out fills the batch: the effective batch is min(fan-out, b), padding costs
+  linearly beyond it, so b should track the fan-out distribution. Its 1.2-1.3x on x86 comes from amortizing the
+  engine's per-call overhead, not from the kernels; on the Pi batching makes fp32 slower per crop.
+- int8's speedup is a per-model, per-device number: 1.9-2.8x on x86, roughly independent of the batch size; on the
+  Pi stage 1 is slower in int8 (0.85x) and stage 2 gains 1.2-1.9x, depending on the batch size.
+- On x86 batching and int8 compose multiplicatively (DeiT-tiny int8 at b = 4 is 2.7x faster than fp32 at b = 1).
+- So the optimizer needs a cost profile per (model, device), which takes minutes per model to collect.
+
+**int8's accuracy cost: free in stage 2, condition-dependent in stage 1.**
+- Stage 2: int8 costs <= 0.01 accuracy at every time of day, so fp32 is dominated there and int8 should be the
+  default rather than a switch; stage 2's real accuracy knob is the model size (small beats tiny by 0.03-0.15).
+- Stage 1: int8 loses ~1% of recall in daylight, ~3-4% in the evening and ~7.5% at night, even when calibrated on all
+  four videos. Admissibility is not a static profile entry: it needs a per-condition profile or a runtime estimate.
+- Accuracy and load are coupled: end-to-end accuracy ~ stage-1 recall x stage-2 accuracy (stage 1 dominates), and a
+  stage-1 loss also lowers stage 2's load. An accuracy constraint must be propagated through the query.
+- Here, the hours where stage-1 int8 costs most (night) have the least traffic and don't need it.
+- In the full query int8 stage 1 adds ~0-3% capacity on x86 (unexplained), and it is slower on the Pi: for this query
+  it is not worth its accuracy cost on either machine.
+
+**Practical constraints.**
+- Worker memory scales with threads x frame and crop sizes: the default 256 MiB fails at 4 threads. int8 shrinks the
+  weights 3-4x but not the frames and crops.
+- Accuracy must be measured in the engine's exact runtime (engine_runtime.py); int8 outputs shift slightly with the
+  batch size, and near-ties flip.
+
+**Implied decision rule, per operator:** first the levers that cost no accuracy (batching up to what the fan-out
+fills, stage-2 int8 as the default), then those that cost accuracy, ranked by capacity gained per accuracy lost, within
+the query's accuracy budget under the current conditions; undo them with hysteresis when the predicted load falls
+below capacity.
+
+**Open:** the cost of a switch (redeploy, compile), hence the hysteresis; latency under a paced rate replay; why int8
+stage 1 adds nothing in the full query; batching under the real, varying fan-out; the end-to-end run on the Pi (needs
+an ARM build of this branch); retrained stage-2 models; the reference's reliability at night.
+
 ## Pieces
 
 | File | Purpose |
@@ -29,6 +75,8 @@ data side, real frames resampled so that the fan-out follows an experiment's sch
 | `quantize_models.py` | Static int8 (QDQ) variants of the query's models, with a sanity check against fp32 in the engine's runtime. |
 | `engine_runtime.py` | Runs a model exactly as the engine does (ovc conversion, OpenVINO 2025.3, engine compile settings); needed for int8. |
 | `time_precision.py` | Single-core time of every model in fp32 and int8 per batch size, in the engine's runtime. |
+| `stage2_accuracy.py` | Stage-2 model variants against the SigLIP reference per evaluation window, in the engine's runtime. |
+| `capacity_test.py` | Capacity of the query per precision configuration and worker-thread count, against the cost model. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
 
 ## Data and environment
@@ -369,6 +417,20 @@ YOLO, crop for DeiT); results in `~/data/adaptive-baseline/precision/timing.csv`
 - Round-to-round spread is up to ~20% (other applications running); YOLO fp32 came out at 79 ms against 61 ms in the
   earlier one-off measurement.
 
+**On the Raspberry Pi 4** (Cortex-A72, no int8 dot-product instructions; same script and settings, OpenVINO 2025.3
+in `~/adaptive/venv`, 2 rounds, not throttled), ms per item:
+
+| Model | fp32, b=1 / 4 | int8, b=1 / 4 | int8 speedup, b=1 / 4 |
+|---|---|---|---|
+| YOLO26n 640x384 | 513 / 527 | 603 / 615 | 0.85x / 0.86x |
+| DeiT-tiny | 299 / 333 | 258 / 254 | 1.16x / 1.31x |
+| DeiT-small | 975 / 1301 | 702 / 685 | 1.39x / 1.90x |
+
+- int8 makes stage 1 *slower* on the Pi, so there it is never worth its accuracy cost; stage 2 gains 1.2-1.9x instead
+  of 2.1-2.8x on x86.
+- On the Pi, fp32 gets slower per item with batching (DeiT-small 975 -> 1301 ms per crop at b = 4) while int8 does
+  not, so the int8 speedup depends on the batch size there. Both knobs' effects depend on the hardware.
+
 ### In the engine: fp32 vs int8 per stage (2026-12-03)
 
 `sweep_stage2.py --dir precision_sweep --ks 4 8 --frames 40 --batches 1 4 8 --models tiny tiny_int8 small small_int8
@@ -392,6 +454,76 @@ Stage 2, ms per crop at k = 8 (k = 4 agrees within ~10% where the batch is full)
   two inferences the engine does other work (UNNEST, CROP_RESIZE, the next buffer), which evicts the model's weights
   from the caches, while the Python loop calls back to back with warm caches. Batching would then amortize the weight
   reload, and int8's 4x smaller weights reload faster. Not verified yet.
+
+### Step 3a: stage-1 accuracy, fp32 vs int8, by time of day (2026-12-03)
+
+Evaluation sets (`~/data/adaptive-baseline/eval/<hhmm>/`, built by `eval/run.sh`): minutes 35-55 of each video at
+1 frame/s (1,200 frames; for 07:08 outside all training and calibration data), stage 1 fp32 (`pool/`), stage 1 int8 in
+the engine's runtime (`reference_labels.py engine`), and the YOLO26x reference at 1280. Vehicle recall / precision
+against the reference (conf > 0.25), all sizes and sides >= 16 px:
+
+| Video | Vehicles per frame (stage 1 / reference) | Recall fp32 -> int8, all | Recall fp32 -> int8, >= 16 px | Precision fp32 -> int8, >= 16 px |
+|---|---|---|---|---|
+| 00:08 night | 0.95 / 1.33 | 0.473 -> 0.438 | 0.596 -> 0.546 | 0.670 -> 0.715 |
+| 07:08 morning | 9.92 / 20.56 | 0.444 -> 0.444 | 0.601 -> 0.595 | 0.914 -> 0.922 |
+| 12:08 noon | 12.46 / 34.04 | 0.335 -> 0.334 | 0.542 -> 0.538 | 0.890 -> 0.900 |
+| 18:08 evening | 9.47 / 24.73 | 0.348 -> 0.341 | 0.508 -> 0.487 | 0.910 -> 0.906 |
+
+- **int8's accuracy cost depends on the conditions:** it loses 1% (relative) of the >= 16 px recall in the morning and
+  at noon, 4% in the evening and 8% at night. The int8 model was calibrated on morning frames only, so part of this
+  may be calibration rather than int8 itself.
+- **Load and int8's cost move in opposite directions here:** the hours with the most vehicles (noon, morning) lose
+  least, and the night, which loses most, has about one vehicle per frame and would not need int8.
+- At night stage 1's precision is low (0.67): headlights and reflections; the reference is likely less reliable too.
+
+**Recalibrated on all four videos** (`quantize_models.py --models stage1 --suffix _int8_mixed --calib-video
+DATA/Bellevue_*.mp4`, 50 frames each from minutes 5-28): recall for >= 16 px, fp32 / int8 morning-calibrated / int8
+mixed: night 0.596 / 0.546 / 0.551, morning 0.601 / 0.595 / 0.598, noon 0.542 / 0.538 / 0.538, evening 0.508 / 0.487 /
+0.494. The mixed calibration keeps the vehicle count within ~2% of fp32 at every time of day, but the night still loses
+~7.5% of its recall (and precision drops to 0.64): the night loss is not a calibration artifact.
+
+### Step 3b: stage-2 accuracy, fp32 vs int8, by time of day (2026-12-03)
+
+`stage2_reference.py --name eval_<hhmm>` labels the crops of the evaluation windows (from fp32 stage 1's boxes, so
+stage 1's errors are left out) and `stage2_accuracy.py` scores the models in the engine's runtime at b = 4 (8 threads;
+2,000 random crops per window, all 1,142 at night). Accuracy against the SigLIP reference; balanced accuracy is noisy
+(few buses and trucks per window). Results: `~/data/adaptive-baseline/stage2/accuracy.csv`.
+
+| Window | Tiny fp32 / int8 | Small fp32 / int8 | Labels changed by int8, tiny / small |
+|---|---|---|---|
+| 00:08 night | 0.677 / 0.679 | 0.827 / 0.821 | 1.6% / 3.7% |
+| 07:08 morning | 0.756 / 0.754 | 0.840 / 0.842 | 1.8% / 4.5% |
+| 12:08 noon | 0.736 / 0.728 | 0.768 / 0.765 | 1.7% / 4.0% |
+| 18:08 evening | 0.759 / 0.750 | 0.839 / 0.833 | 2.5% / 3.5% |
+
+- **In stage 2 int8 costs at most 0.01 of accuracy at any time of day**, night included, while it is 2.1x (tiny) and
+  2.8x (small) faster in the engine. fp32 is therefore dominated in stage 2: the precision switch is a real decision
+  only in stage 1, and stage 2's real knob is the model (tiny vs small).
+- **Model size matters far more than precision:** small beats tiny by 0.03 (noon) to 0.15 (night); int8 small (~60 ms
+  per crop at b = 4) is more accurate than fp32 tiny (~50 ms) everywhere. The stage-2 models are the interim ones
+  trained on morning data only, which likely explains tiny's weak night.
+
+### Step 5: capacity with several worker threads (2026-12-03)
+
+`capacity_test.py` runs the query on 120 frames with 8 vehicles each, file source at full speed (frames / time is the
+capacity), DeiT-tiny at b = 4, 4 GiB worker memory (the default 256 MiB runs out of unpooled memory from 4 threads on:
+a frame is ~3 MB decoded plus 8 crops of 0.6 MB). Predicted = threads / one-thread cost per frame from the precision
+sweep (fp32/fp32 497 ms, fp32/int8 290 ms, int8/int8 260 ms). Frames per second, measured / predicted:
+
+| Threads | fp32 / fp32 | fp32 / int8 | int8 / int8 |
+|---|---|---|---|
+| 1 | 2.21 / 2.01 | 3.75 / 3.44 | 3.69 / 3.85 |
+| 2 | 3.97 / 4.02 | 6.76 / 6.89 | 6.77 / 7.69 |
+| 4 | 7.95 / 8.05 | 13.54 / 13.78 | 13.62 / 15.39 |
+| 8 | 14.88 / 16.10 | 25.59 / 27.55 | 26.38 / 30.77 |
+
+- **The one-thread cost model predicts the capacity within ~10% up to 8 threads**, and capacity scales almost
+  linearly with the threads, so the overload point of a configuration is computable: e.g. at 10 frames/s with 8
+  vehicles each, 4 threads overload in fp32 (7.95) and keep up with int8 stage 2 (13.5).
+- **int8 in stage 2 gives 1.7x capacity end to end** (at every thread count).
+- **int8 in stage 1 adds almost nothing in the full query** (+0-3%), although stage 1 alone runs 1.5x faster in
+  int8 and the model predicts +12%. Not explained yet; together with its accuracy cost (step 3a), int8 stage 1 is not
+  worth it in this query on this machine either.
 
 ## Validated
 
