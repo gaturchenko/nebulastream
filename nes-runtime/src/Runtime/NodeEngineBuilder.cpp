@@ -35,6 +35,12 @@ NodeEngineBuilder::NodeEngineBuilder(const WorkerConfiguration& workerConfigurat
 {
 }
 
+NodeEngineBuilder& NodeEngineBuilder::setRuntimeStatistics(std::shared_ptr<RuntimeStatisticsRegistry> registry)
+{
+    runtimeStatistics = std::move(registry);
+    return *this;
+}
+
 std::unique_ptr<NodeEngine> NodeEngineBuilder::build(const Host& host)
 {
     auto bufferManager = BufferManager::create(
@@ -45,7 +51,8 @@ std::unique_ptr<NodeEngine> NodeEngineBuilder::build(const Host& host)
         std::make_shared<NesDefaultMemoryAllocator>());
     auto queryLog = std::make_shared<QueryLog>();
 
-    auto queryEngine = std::make_unique<QueryEngine>(workerConfiguration.queryEngine, statisticsListener, queryLog, bufferManager, host);
+    auto queryEngine = std::make_unique<QueryEngine>(
+        workerConfiguration.queryEngine, statisticsListener, queryLog, bufferManager, host, runtimeStatistics);
 
     auto sourceProvider = std::make_unique<SourceProvider>(workerConfiguration.defaultMaxInflightBuffers, bufferManager);
 

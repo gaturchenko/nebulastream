@@ -31,8 +31,10 @@
 namespace NES
 {
 
-InferModelPhysicalOperator::InferModelPhysicalOperator(CompiledModel model, ModelTensorAccess tensors)
-    : threadLocal(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), 1)), tensors(std::move(tensors))
+InferModelPhysicalOperator::InferModelPhysicalOperator(
+    CompiledModel model, ModelTensorAccess tensors, std::shared_ptr<InferenceOperatorStatistics> statistics)
+    : threadLocal(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), 1, std::move(statistics)))
+    , tensors(std::move(tensors))
 {
 }
 

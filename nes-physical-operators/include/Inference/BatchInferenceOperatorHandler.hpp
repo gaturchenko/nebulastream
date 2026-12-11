@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -27,6 +28,7 @@
 #include <Runtime/Execution/OperatorHandler.hpp>
 #include <Runtime/QueryTerminationType.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <Sequencing/SequenceData.hpp>
 #include <Time/Timestamp.hpp>
 #include <Watermark/MultiOriginWatermarkProcessor.hpp>
@@ -56,8 +58,14 @@ class BatchInferenceOperatorHandler final : public OperatorHandler
 {
 public:
     /// `tupleSize` is the size of a batch record, `inputTupleSize` the size of a record's slot in the input tensor.
+    /// If the worker collects runtime statistics, the handler counts how long its batches take to gather in `statistics`.
     BatchInferenceOperatorHandler(
-        std::vector<OriginId> inputOriginIds, OriginId outputOriginId, uint64_t batchSize, uint64_t tupleSize, uint64_t inputTupleSize);
+        std::vector<OriginId> inputOriginIds,
+        OriginId outputOriginId,
+        uint64_t batchSize,
+        uint64_t tupleSize,
+        uint64_t inputTupleSize,
+        std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
 
     /// The offset of the input tensor in a batch buffer of `batchSize` records of `tupleSize` bytes.
     [[nodiscard]] static uint64_t tensorOffset(uint64_t batchSize, uint64_t tupleSize);
@@ -90,7 +98,9 @@ public:
     storeOverflow(WorkerThreadId worker, AbstractBufferProvider& bufferProvider, const int8_t* content, uint64_t size);
 
     /// Counts the record `worker` reserved as written, and emits its batch if that was the last record of a full batch.
-    void commitRecord(WorkerThreadId worker, PipelineExecutionContext& pipelineCtx);
+    /// `creationTimestamp` is the creation timestamp of the record's input buffer. A batch carries the oldest of those of
+    /// its records, so the latency measured downstream is that of its oldest record.
+    void commitRecord(WorkerThreadId worker, PipelineExecutionContext& pipelineCtx, Timestamp creationTimestamp);
 
     /// Accounts for a processed input buffer and emits a watermark-only buffer if the output watermark advanced.
     void finishInputBuffer(Timestamp watermark, SequenceData sequenceData, OriginId originId, PipelineExecutionContext& pipelineCtx);
@@ -114,10 +124,15 @@ private:
         int8_t* firstTensorSlot;
         /// The input watermark when the batch was started, a lower bound of its records' timestamps. Constant.
         Timestamp lowerBound;
+        /// When the first record claimed a slot of the batch, which starts it. Constant.
+        std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
         /// Slots claimed by fetch_add.
         std::atomic<uint64_t> claims{0};
         /// Records written. The worker whose commit brings it to batchSize emits the batch.
         std::atomic<uint64_t> committed{0};
+        /// The oldest creation timestamp of the input buffers of its records, INVALID_VALUE before the first commit.
+        /// Lowered before a record is committed, so the commit that completes the batch sees the final value.
+        std::atomic<Timestamp::Underlying> oldestCreation{Timestamp::INVALID_VALUE};
         /// Guards attaching child buffers, which TupleBuffer does not synchronize.
         std::mutex childMutex;
     };
@@ -128,6 +143,10 @@ private:
         /// The buffer and record count of the batch, or none for a watermark-only buffer.
         std::optional<TupleBuffer> batch;
         uint64_t numberOfRecords = 0;
+        /// The oldest creation timestamp of the batch's records, none for a watermark-only buffer.
+        std::optional<Timestamp> creationTimestamp;
+        /// How long the batch took to gather, none for a watermark-only buffer.
+        std::optional<std::chrono::nanoseconds> gatherTime;
         SequenceNumber sequenceNumber{SequenceNumber::INITIAL};
         Timestamp watermark{Timestamp::INITIAL_VALUE};
     };
@@ -159,6 +178,7 @@ private:
     uint64_t batchSize;
     uint64_t tupleSize;
     uint64_t inputTupleSize;
+    std::shared_ptr<InferenceOperatorStatistics> statistics;
     std::unique_ptr<MultiOriginWatermarkProcessor> watermarkProcessor;
 
     /// Sized by `setup`, before the workers run, and not resized afterwards, so every worker may access its own state

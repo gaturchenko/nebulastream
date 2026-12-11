@@ -57,7 +57,7 @@ void inferBatch(
         nautilus::memset(inputTensor + (numberOfRecords * inputTupleSize), 0, (capacity - numberOfRecords) * inputTupleSize);
     }
 
-    nautilus::invoke(inferWithInputProxy, runtimes, ctx.workerThreadId, inputTensor);
+    nautilus::invoke(inferWithInputProxy, runtimes, ctx.workerThreadId, inputTensor, numberOfRecords);
 
     const auto outputTensor = nautilus::invoke(getOutputTensorProxy, runtimes, ctx.workerThreadId);
     nautilus::val<uint64_t> slot = 0;

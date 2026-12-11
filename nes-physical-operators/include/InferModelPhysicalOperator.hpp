@@ -22,6 +22,7 @@
 
 #include <Inference/ModelTensorAccess.hpp>
 #include <Interface/Record.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 
 #include <Identifiers/QualifiedIdentifier.hpp>
 #include <CompilationContext.hpp>
@@ -40,7 +41,9 @@ struct ThreadLocalRuntimeWrapper;
 class InferModelPhysicalOperator final : public PhysicalOperatorConcept
 {
 public:
-    InferModelPhysicalOperator(CompiledModel model, ModelTensorAccess tensors);
+    /// Counts the model calls in `statistics`, if given, and the worker collects runtime statistics.
+    InferModelPhysicalOperator(
+        CompiledModel model, ModelTensorAccess tensors, std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
 
     void setup(ExecutionContext& executionCtx, CompilationContext& compilationContext) const override;
     void execute(ExecutionContext& ctx, Record& record) const override;

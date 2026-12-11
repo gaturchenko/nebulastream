@@ -85,7 +85,7 @@ public:
 
 TEST_F(DecideInferenceBatchingRuleTest, DeclaredBatchSizeBatches)
 {
-    EXPECT_EQ(decide("tiny_dynamic_batch.onnx", ModelSettings{.batchSize = 4}), 4);
+    EXPECT_EQ(decide("tiny_dynamic_batch.onnx", ModelSettings{.batchSize = 4, .confidenceField = std::nullopt}), 4);
 }
 
 TEST_F(DecideInferenceBatchingRuleTest, NoDeclaredBatchSizeRunsUnbatched)
@@ -97,7 +97,7 @@ TEST_F(DecideInferenceBatchingRuleTest, NoDeclaredBatchSizeRunsUnbatched)
 
 TEST_F(DecideInferenceBatchingRuleTest, DeclaredBatchSizeOneRunsUnbatched)
 {
-    EXPECT_EQ(decide("tiny_dynamic_batch.onnx", ModelSettings{.batchSize = 1}), std::nullopt);
+    EXPECT_EQ(decide("tiny_dynamic_batch.onnx", ModelSettings{.batchSize = 1, .confidenceField = std::nullopt}), std::nullopt);
 }
 
 /// NOLINTEND(bugprone-unchecked-optional-access, readability-magic-numbers)

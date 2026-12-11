@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -37,6 +38,23 @@ struct OriginMaps
     /// Today, these operators are the window-based operators.
     /// Origins that are not in the map, e.g., sources, are leaves of the critical path.
     std::unordered_map<OriginId, std::vector<OriginId>> inputsOfOrigins;
+};
+
+/// How long backpressure blocked a source, cumulative since the start of its query.
+struct SourceBackpressureSnapshot
+{
+    OriginId source = INVALID<OriginId>;
+    /// The waits of the source that blocked, including a wait that is still in progress.
+    uint64_t blockedWaits = 0;
+    /// The time the source was blocked, including the elapsed time of a wait in progress.
+    uint64_t blockedNanos = 0;
+
+    [[nodiscard]] uint64_t events() const { return blockedWaits; }
+
+    [[nodiscard]] SourceBackpressureSnapshot operator-(const SourceBackpressureSnapshot& earlier) const
+    {
+        return {.source = source, .blockedWaits = blockedWaits - earlier.blockedWaits, .blockedNanos = blockedNanos - earlier.blockedNanos};
+    }
 };
 
 namespace detail
@@ -169,6 +187,9 @@ public:
     /// Returns a new internal voter without any votes, for the operator that produces `outputOrigin`.
     /// Thread-safe.
     [[nodiscard]] InternalBackpressureVoter newInternalVoter(OriginId outputOrigin) const;
+
+    /// How long backpressure blocked each source of the query so far, thread-safe.
+    [[nodiscard]] std::vector<SourceBackpressureSnapshot> blockedTimes() const;
 
 private:
     std::shared_ptr<const detail::BackpressureState> state;

@@ -15,7 +15,9 @@
 #include <ExecutableQueryPlan.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -27,14 +29,19 @@
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <Runtime/AbstractBufferProvider.hpp>
+#include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
+#include <RuntimeStatistics/SinkStatistics.hpp>
 #include <Sinks/SinkProvider.hpp>
 #include <Sources/SourceHandle.hpp>
 #include <Sources/SourceProvider.hpp>
+#include <Time/Timestamp.hpp>
 #include <Util/Overloaded.hpp>
 #include <BackpressureManager.hpp>
 #include <CompiledQueryPlan.hpp>
 #include <ErrorHandling.hpp>
 #include <ExecutablePipelineStage.hpp>
+#include <PipelineExecutionContext.hpp>
 
 namespace NES
 {
@@ -63,6 +70,65 @@ std::ostream& operator<<(std::ostream& os, const ExecutableQueryPlan& instantiat
     return os;
 }
 
+namespace
+{
+/// Measures the latency of the buffers a sink receives if the worker collects runtime statistics, and otherwise only
+/// forwards them. The latency of a buffer is the time since its creation timestamp, see `SinkStatistics`.
+class SinkLatencyStage final : public ExecutablePipelineStage
+{
+public:
+    SinkLatencyStage(std::unique_ptr<ExecutablePipelineStage> sink, const PipelineId pipelineId)
+        : sink(std::move(sink)), statistics(std::make_shared<SinkStatistics>(pipelineId))
+    {
+    }
+
+    void start(PipelineExecutionContext& pipelineExecutionContext) override
+    {
+        sink->start(pipelineExecutionContext);
+        if (auto* registry = pipelineExecutionContext.getRuntimeStatistics())
+        {
+            statistics->setup(pipelineExecutionContext.getNumberOfWorkerThreads());
+            registry->registerSink(pipelineExecutionContext.getQueryId(), statistics);
+            countedStatistics.store(statistics.get(), std::memory_order_release);
+        }
+    }
+
+    void execute(const TupleBuffer& inputTupleBuffer, PipelineExecutionContext& pipelineExecutionContext) override
+    {
+        auto* counted = countedStatistics.load(std::memory_order_acquire);
+        if (counted != nullptr)
+        {
+            counted->recordWatermark(pipelineExecutionContext.getWorkerThreadId(), inputTupleBuffer.getWatermark().getRawValue());
+        }
+        if (counted != nullptr && inputTupleBuffer.getNumberOfTuples() > 0)
+        {
+            const auto created = inputTupleBuffer.getCreationTimestampInMS().getRawValue();
+            if (created == Timestamp::INITIAL_VALUE)
+            {
+                counted->recordUnstampedBuffer(pipelineExecutionContext.getWorkerThreadId());
+            }
+            else
+            {
+                const auto now = Timestamp::nowInMilliseconds().getRawValue();
+                counted->recordBuffer(
+                    pipelineExecutionContext.getWorkerThreadId(), inputTupleBuffer.getNumberOfTuples(), now > created ? now - created : 0);
+            }
+        }
+        sink->execute(inputTupleBuffer, pipelineExecutionContext);
+    }
+
+    void stop(PipelineExecutionContext& pipelineExecutionContext) override { sink->stop(pipelineExecutionContext); }
+
+protected:
+    std::ostream& toString(std::ostream& os) const override { return os << *sink; }
+
+private:
+    std::unique_ptr<ExecutablePipelineStage> sink;
+    std::shared_ptr<SinkStatistics> statistics;
+    std::atomic<SinkStatistics*> countedStatistics{nullptr};
+};
+}
+
 std::unique_ptr<ExecutableQueryPlan>
 ExecutableQueryPlan::instantiate(CompiledQueryPlan& compiledQueryPlan, const SourceProvider& sourceProvider)
 {
@@ -82,7 +148,7 @@ ExecutableQueryPlan::instantiate(CompiledQueryPlan& compiledQueryPlan, const Sou
 
     auto& [pipelineId, descriptor, predecessors] = compiledQueryPlan.sinks.front();
 
-    auto sink = ExecutablePipeline::create(pipelineId, lower(descriptor), {});
+    auto sink = ExecutablePipeline::create(pipelineId, std::make_unique<SinkLatencyStage>(lower(descriptor), pipelineId), {});
     compiledQueryPlan.pipelines.push_back(sink);
     for (const auto& predecessor : predecessors)
     {

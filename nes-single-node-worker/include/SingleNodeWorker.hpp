@@ -23,12 +23,14 @@
 #include <Listeners/QueryLog.hpp>
 #include <Plans/LogicalPlan.hpp>
 #include <Runtime/NodeEngine.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 
 #include <Util/Pointers.hpp>
 #include <CompositeStatisticListener.hpp>
 #include <ErrorHandling.hpp>
 #include <QueryCompiler.hpp>
 #include <QueryStatus.hpp>
+#include <RuntimeStatisticsSampler.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
 #include <WorkerStatus.hpp>
 
@@ -45,6 +47,9 @@ inline constexpr std::string_view SingleNodeWorkerBinaryName{"nes-single-node-wo
 class SingleNodeWorker
 {
     SharedPtr<CompositeStatisticListener> listener;
+    /// Null unless the worker collects runtime statistics.
+    std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics;
+    std::shared_ptr<RuntimeStatisticsSampler> runtimeStatisticsSampler;
     SharedPtr<NodeEngine> nodeEngine;
     UniquePtr<QueryCompilation::QueryCompiler> compiler;
     SingleNodeWorkerConfiguration configuration;

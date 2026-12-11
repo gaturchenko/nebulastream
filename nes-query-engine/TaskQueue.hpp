@@ -110,6 +110,16 @@ public:
         return readElementAssumingItExists();
     }
 
+    /// The approximate number of tasks in the internal queue, for statistics.
+    [[nodiscard]] size_t approximateInternalSize() const { return internal.size(); }
+
+    /// The approximate number of tasks in the admission queue, for statistics.
+    [[nodiscard]] size_t approximateAdmissionSize() const
+    {
+        const auto size = admission.sizeGuess();
+        return size > 0 ? static_cast<size_t>(size) : 0;
+    }
+
     /// Non-Blocking version of `getNextTaskBlocking` if the queue is empty, this method returns an empty optional.
     std::optional<TaskType> getNextTaskNonBlocking()
     {

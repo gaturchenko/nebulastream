@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <folly/Synchronized.h>
 #include <BackpressureManager.hpp>
 #include <Callback.hpp>
@@ -99,6 +100,11 @@ struct RunningQueryPlanNode
 
     std::function<void(Exception)> unregisterWithError;
     CallbackRef planRef;
+
+    /// Set when the pipeline starts if the worker collects runtime statistics. Work tasks read the raw pointer, as they may
+    /// run concurrently with the start, e.g., of a pipeline that a source feeds while another pipeline is still starting.
+    std::shared_ptr<PipelineStatistics> statistics;
+    std::atomic<PipelineStatistics*> countedStatistics{nullptr};
 };
 
 struct QueryLifetimeListener

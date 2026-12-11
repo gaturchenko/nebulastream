@@ -284,7 +284,8 @@ PlanOutput SqlPlanner::plan(const std::string_view sql) const
             {
                 const auto modelSchema = ModelSchema{.inputs = stmt.inputs, .outputs = stmt.outputs};
                 /// create validates the settings against the model, e.g. a batch size above 1 against its batch dimension.
-                const auto model = RegisteredModel::create(stmt.name, stmt.path, modelSchema, ModelSettings{.batchSize = stmt.batchSize});
+                const auto model = RegisteredModel::create(
+                    stmt.name, stmt.path, modelSchema, ModelSettings{.batchSize = stmt.batchSize, .confidenceField = stmt.confidenceField});
                 return PlannedCreateModel{
                     .name = model.getName(),
                     .path = model.getPath().string(),

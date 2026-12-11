@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -67,11 +68,13 @@ BatchInferenceOperatorHandler::BatchInferenceOperatorHandler(
     const OriginId outputOriginId,
     const uint64_t batchSize,
     const uint64_t tupleSize,
-    const uint64_t inputTupleSize)
+    const uint64_t inputTupleSize,
+    std::shared_ptr<InferenceOperatorStatistics> statistics)
     : outputOriginId(outputOriginId)
     , batchSize(batchSize)
     , tupleSize(tupleSize)
     , inputTupleSize(inputTupleSize)
+    , statistics(std::move(statistics))
     , watermarkProcessor(std::make_unique<MultiOriginWatermarkProcessor>(inputOriginIds))
 {
     PRECONDITION(batchSize > 1, "Cross-buffer batching needs a batch size above 1, got {}", batchSize);
@@ -84,6 +87,10 @@ void BatchInferenceOperatorHandler::setup(const uint64_t numberOfWorkerThreads)
     if (workers.size() < numberOfWorkerThreads)
     {
         workers.resize(numberOfWorkerThreads);
+    }
+    if (statistics != nullptr)
+    {
+        statistics->setup(numberOfWorkerThreads);
     }
 }
 
@@ -196,10 +203,16 @@ uint64_t BatchInferenceOperatorHandler::storeOverflow(
     return batch.buffer.storeChildBuffer(copy).getRawValue();
 }
 
-void BatchInferenceOperatorHandler::commitRecord(const WorkerThreadId worker, PipelineExecutionContext& pipelineCtx)
+void BatchInferenceOperatorHandler::commitRecord(
+    const WorkerThreadId worker, PipelineExecutionContext& pipelineCtx, const Timestamp creationTimestamp)
 {
     auto& state = stateOf(worker, true);
     state.reserved = false;
+    auto oldest = state.batch->oldestCreation.load(std::memory_order_relaxed);
+    while (creationTimestamp.getRawValue() < oldest
+           && !state.batch->oldestCreation.compare_exchange_weak(oldest, creationTimestamp.getRawValue(), std::memory_order_relaxed))
+    {
+    }
     /// Releases the worker's writes to the slot. The commit that completes the batch acquires all of them.
     if (state.batch->committed.fetch_add(1, std::memory_order_acq_rel) + 1 != batchSize)
     {
@@ -282,6 +295,11 @@ BatchInferenceOperatorHandler::Emission BatchInferenceOperatorHandler::prepareEm
     {
         openBatches.remove(batch);
         emission.numberOfRecords = batch->committed.load(std::memory_order_acquire);
+        if (const auto oldest = batch->oldestCreation.load(std::memory_order_relaxed); oldest != Timestamp::INVALID_VALUE)
+        {
+            emission.creationTimestamp = Timestamp(oldest);
+        }
+        emission.gatherTime = std::chrono::steady_clock::now() - batch->started;
         emission.batch = std::move(batch->buffer);
     }
     const auto watermark = std::max(outputWatermark(), lastEmittedWatermark);
@@ -300,7 +318,7 @@ void BatchInferenceOperatorHandler::emit(Emission emission, PipelineExecutionCon
     tupleBuffer.setChunkNumber(INITIAL_CHUNK_NUMBER);
     tupleBuffer.setLastChunk(true);
     tupleBuffer.setWatermark(emission.watermark);
-    tupleBuffer.setCreationTimestampInMS(Timestamp::nowInMilliseconds());
+    tupleBuffer.setCreationTimestampInMS(emission.creationTimestamp.value_or(Timestamp::nowInMilliseconds()));
     tupleBuffer.setNumberOfTuples(0);
     if (emission.numberOfRecords > 0)
     {
@@ -311,6 +329,11 @@ void BatchInferenceOperatorHandler::emit(Emission emission, PipelineExecutionCon
             pagedVector.incrementNumberOfRecords();
         }
         tupleBuffer.setNumberOfTuples(emission.numberOfRecords);
+    }
+
+    if (statistics != nullptr && emission.gatherTime.has_value() && pipelineCtx.getRuntimeStatistics() != nullptr)
+    {
+        statistics->recordGatheredBatch(pipelineCtx.getWorkerThreadId(), emission.numberOfRecords, *emission.gatherTime);
     }
 
     NES_TRACE(

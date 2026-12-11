@@ -266,36 +266,50 @@ public:
             throw FieldAlreadyExists("Field name collision in model output schema {}", outputSchemaExp.error());
         }
 
-        return CreateModelStatement{
+        auto statement = CreateModelStatement{
             .name = fmt::format("{}", modelName),
             .path = modelPath,
             .inputs = std::move(inputSchemaExp).value(),
             .outputs = std::move(outputSchemaExp).value(),
             .ifNotExists = modelDefAST->ifNotExists() != nullptr,
-            .batchSize = bindModelBatchSize(modelDefAST)};
+            .batchSize = std::nullopt,
+            .confidenceField = std::nullopt};
+        bindModelOptions(modelDefAST, statement);
+        return statement;
     }
 
-    /// Reads the model options of CREATE MODEL ... SET (...).
-    /// Currently, the only option is INFERENCE.BATCH_SIZE.
-    static std::optional<uint64_t> bindModelBatchSize(AntlrSQLParser::CreateModelDefinitionContext* modelDefAST)
+    /// Reads the model options of CREATE MODEL ... SET (...): INFERENCE.BATCH_SIZE and INFERENCE.CONFIDENCE.
+    static void bindModelOptions(AntlrSQLParser::CreateModelDefinitionContext* modelDefAST, CreateModelStatement& statement)
     {
         if (modelDefAST->optionsClause() == nullptr)
         {
-            return std::nullopt;
+            return;
         }
         static const auto InferenceIdentifier = Identifier::parse("INFERENCE");
         static const auto BatchSizeIdentifier = Identifier::parse("BATCH_SIZE");
-        std::optional<uint64_t> batchSize;
+        static const auto ConfidenceIdentifier = Identifier::parse("CONFIDENCE");
         for (const auto& [optionNamespace, options] : bindConfigOptions(modelDefAST->optionsClause()->options->namedConfigExpression()))
         {
             for (const auto& [key, value] : options)
             {
-                if (optionNamespace != InferenceIdentifier or key != BatchSizeIdentifier)
+                if (optionNamespace != InferenceIdentifier or (key != BatchSizeIdentifier and key != ConfidenceIdentifier))
                 {
                     throw InvalidConfigParameter(
-                        "Unknown model option {}.{}, the supported option is INFERENCE.BATCH_SIZE", optionNamespace, key);
+                        "Unknown model option {}.{}, the supported options are INFERENCE.BATCH_SIZE and INFERENCE.CONFIDENCE",
+                        optionNamespace,
+                        key);
                 }
                 const auto* literal = std::get_if<Literal>(&value);
+                if (key == ConfidenceIdentifier)
+                {
+                    const auto* field = literal == nullptr ? nullptr : std::get_if<std::string>(literal);
+                    if (field == nullptr or field->empty())
+                    {
+                        throw InvalidConfigParameter("Model option INFERENCE.CONFIDENCE must name an output field as a string");
+                    }
+                    statement.confidenceField = *field;
+                    continue;
+                }
                 const auto parsed = literal == nullptr
                     ? std::optional<int64_t>{}
                     : std::visit(
@@ -321,10 +335,9 @@ public:
                 {
                     throw InvalidConfigParameter("Model option INFERENCE.BATCH_SIZE must be an integer of at least 1");
                 }
-                batchSize = static_cast<uint64_t>(*parsed);
+                statement.batchSize = static_cast<uint64_t>(*parsed);
             }
         }
-        return batchSize;
     }
 
     Statement bindCreateStatement(AntlrSQLParser::CreateStatementContext* createAST) const

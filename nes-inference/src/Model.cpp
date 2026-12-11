@@ -14,6 +14,7 @@
 
 #include <Model.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -31,9 +32,11 @@
 
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/UnboundField.hpp>
+#include <Identifiers/Identifier.hpp>
 #include <Schema/Schema.hpp>
 #include <Schema/SchemaFwd.hpp>
 #include <Util/Reflection.hpp>
+#include <fmt/format.h>
 #include <ErrorHandling.hpp>
 #include <Inference.hpp>
 
@@ -62,6 +65,7 @@ struct
     std::optional<Schema<UnqualifiedUnboundField, Ordered>> outputs;
     /// Absent in plans serialized before model settings existed, which then read as no settings.
     std::optional<uint64_t> batchSize;
+    std::optional<std::string> confidenceField;
 };
 }
 
@@ -166,12 +170,13 @@ Reflected Reflector<RegisteredModel>::operator()(const RegisteredModel& model, c
             .imported = std::make_optional(Reflector<ImportedModel>{}(model.getImported(), context)),
             .inputs = std::make_optional(model.getSchema().inputs),
             .outputs = std::make_optional(model.getSchema().outputs),
-            .batchSize = model.getSettings().batchSize});
+            .batchSize = model.getSettings().batchSize,
+            .confidenceField = model.getSettings().confidenceField});
 }
 
 RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
 {
-    auto [name, path, imported, inputs, outputs, batchSize] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
+    auto [name, path, imported, inputs, outputs, batchSize, confidenceField] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
     if (!name.has_value() || !path.has_value() || !imported.has_value() || !inputs.has_value() || !outputs.has_value())
     {
         throw CannotDeserialize("Failed to deserialize RegisteredModel");
@@ -183,7 +188,7 @@ RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, c
         std::filesystem::path(std::move(path).value()),
         context.unreflect<ImportedModel>(imported.value()),
         std::move(schema),
-        ModelSettings{.batchSize = batchSize}};
+        ModelSettings{.batchSize = batchSize, .confidenceField = std::move(confidenceField)}};
 }
 
 RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path path, ModelSchema schema, ModelSettings settings)
@@ -255,6 +260,24 @@ RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path 
                 name,
                 *settings.batchSize);
         }
+    }
+
+    if (settings.confidenceField.has_value())
+    {
+        /// Stored in the canonical form of the field's name, which the lowering looks up.
+        const auto wanted = fmt::format("{}", Identifier::parse(*settings.confidenceField));
+        const auto field = std::ranges::find_if(
+            schema.outputs, [&wanted](const auto& output) { return fmt::format("{}", output.getFullyQualifiedName()) == wanted; });
+        if (field == schema.outputs.end())
+        {
+            throw InvalidConfigParameter("Model '{}': INFERENCE.CONFIDENCE names '{}', which is not an output field", name, wanted);
+        }
+        if (not field->getDataType().isType(DataType::Type::FLOAT32))
+        {
+            throw InvalidConfigParameter(
+                "Model '{}': the confidence field '{}' must be a FLOAT32 output, not {}", name, wanted, field->getDataType());
+        }
+        settings.confidenceField = wanted;
     }
 
     return {std::move(name), std::move(path), std::move(*imported), std::move(schema), std::move(settings)};

@@ -21,6 +21,7 @@
 #include <Inference/ModelTensorAccess.hpp>
 #include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <Interface/RecordBuffer.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <Schema/Schema.hpp>
 #include <CompilationContext.hpp>
 #include <ExecutionContext.hpp>
@@ -41,8 +42,13 @@ struct ThreadLocalRuntimeWrapper;
 class CrossBufferBatchInferModelPhysicalOperator final : public PhysicalOperatorConcept
 {
 public:
+    /// Counts the model calls in `statistics`, if given, and the worker collects runtime statistics.
     CrossBufferBatchInferModelPhysicalOperator(
-        CompiledModel model, ModelTensorAccess tensors, const Schema<QualifiedUnboundField, Ordered>& inputSchema, size_t batchSize);
+        CompiledModel model,
+        ModelTensorAccess tensors,
+        const Schema<QualifiedUnboundField, Ordered>& inputSchema,
+        size_t batchSize,
+        std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
 
     void setup(ExecutionContext& executionCtx, CompilationContext& compilationContext) const override;
     void open(ExecutionContext& executionCtx, RecordBuffer& recordBuffer) const override;
