@@ -22,6 +22,7 @@
 #include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <Interface/Record.hpp>
 #include <Interface/RecordBuffer.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <Schema/Schema.hpp>
 #include <CompilationContext.hpp>
 #include <ExecutionContext.hpp>
@@ -45,8 +46,13 @@ class BatchInferModelPhysicalOperator final : public PhysicalOperatorConcept
 public:
     /// `inputSchema` is the schema of the records that enter the operator. The batch stores them without their model
     /// input, which is written straight into the input tensor (see ModelTensorAccess::makeBatchLayout).
+    /// Counts the model calls in `statistics`, if given and the worker collects runtime statistics.
     BatchInferModelPhysicalOperator(
-        CompiledModel model, ModelTensorAccess tensors, const Schema<QualifiedUnboundField, Ordered>& inputSchema, size_t batchSize);
+        CompiledModel model,
+        ModelTensorAccess tensors,
+        const Schema<QualifiedUnboundField, Ordered>& inputSchema,
+        size_t batchSize,
+        std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
 
     void setup(ExecutionContext& executionCtx, CompilationContext& compilationContext) const override;
     void open(ExecutionContext& executionCtx, RecordBuffer& recordBuffer) const override;

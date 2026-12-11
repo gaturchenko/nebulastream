@@ -42,8 +42,12 @@ namespace NES
 {
 
 BatchInferModelPhysicalOperator::BatchInferModelPhysicalOperator(
-    CompiledModel model, ModelTensorAccess tensors, const Schema<QualifiedUnboundField, Ordered>& inputSchema, const size_t batchSize)
-    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), batchSize))
+    CompiledModel model,
+    ModelTensorAccess tensors,
+    const Schema<QualifiedUnboundField, Ordered>& inputSchema,
+    const size_t batchSize,
+    std::shared_ptr<InferenceOperatorStatistics> statistics)
+    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), batchSize, std::move(statistics)))
     , tensors(std::move(tensors))
     , batchLayout(this->tensors.makeBatchLayout(inputSchema))
     , batchSize(batchSize)

@@ -14,6 +14,8 @@
 
 #include <SingleNodeWorkerConfiguration.hpp>
 
+#include <chrono>
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <utility>
@@ -83,22 +85,102 @@ const ConfigField<bool> ENABLE_GOOGLE_EVENT_TRACE{
     Identifier::parse("enable_event_trace"),
     "Enable Google Event Trace logging that generates Chrome tracing compatible JSON files for performance analysis.",
     false};
+
+const ConfigField<bool> ENABLE_RUNTIME_STATISTICS{
+    Identifier::parse("runtime_statistics"),
+    "Collect runtime statistics of the queries (inference operator costs, sink latency) for the worker's optimizer.",
+    false};
+
+/// A positive number of milliseconds.
+std::expected<uint64_t, Exception> parsePositiveMillis(const ConfigLiteral& literal)
+{
+    return tryGetOr<int64_t>(literal, expectedType<uint64_t>())
+        .and_then(narrowConfigValue<int64_t, uint64_t>)
+        .and_then(
+            [](const uint64_t value) -> std::expected<uint64_t, Exception>
+            {
+                if (value == 0)
+                {
+                    return std::unexpected{InvalidConfigParameter("the duration must be positive")};
+                }
+                return value;
+            });
+}
+
+const ConfigField<uint64_t> RUNTIME_STATISTICS_INTERVAL_MS{
+    Identifier::parse("runtime_statistics_interval_ms"),
+    "How often the runtime statistics are sampled, in milliseconds. Bounds the time resolution of their windows.",
+    parsePositiveMillis,
+    uint64_t{100}};
+
+const ConfigField<uint64_t> RUNTIME_STATISTICS_RETENTION_MS{
+    Identifier::parse("runtime_statistics_retention_ms"),
+    "How long the samples of the runtime statistics are kept, in milliseconds.",
+    parsePositiveMillis,
+    uint64_t{60000}};
+
+const ConfigField<uint64_t> RUNTIME_STATISTICS_MIN_EVENTS{
+    Identifier::parse("runtime_statistics_min_events"),
+    "The number of events (model calls, sink tuples) a window of the runtime statistics has to cover.",
+    [](const ConfigLiteral& literal)
+    { return tryGetOr<int64_t>(literal, expectedType<uint64_t>()).and_then(narrowConfigValue<int64_t, uint64_t>); },
+    uint64_t{32}};
+
+const ConfigField<uint64_t> RUNTIME_STATISTICS_MIN_SPAN_MS{
+    Identifier::parse("runtime_statistics_min_span_ms"),
+    "The shortest window of the runtime statistics, in milliseconds.",
+    parsePositiveMillis,
+    uint64_t{500}};
+
+const ConfigField<uint64_t> RUNTIME_STATISTICS_MAX_SPAN_MS{
+    Identifier::parse("runtime_statistics_max_span_ms"),
+    "The longest window of the runtime statistics, in milliseconds. A window that covers fewer events is marked as insufficient.",
+    parsePositiveMillis,
+    uint64_t{30000}};
+
+const ConfigField<std::string> RUNTIME_STATISTICS_OUTPUT{
+    Identifier::parse("runtime_statistics_output"),
+    "If set, every sample of the runtime statistics is appended to <value>_inference.csv and <value>_latency.csv.",
+    std::string{}};
 /// NOLINTEND(bugprone-throwing-static-initialization)
 
 }
 
 Schema<QualifiedErasedConfigField, Ordered> SingleNodeWorkerConfiguration::getConfigSchema()
 {
-    return createConfigSchema(DATA_ADDRESS, GRPC_ADDRESS_URI, LOG_LEVEL, ENABLE_GOOGLE_EVENT_TRACE, WorkerConfiguration::getConfigSchema());
+    return createConfigSchema(
+        DATA_ADDRESS,
+        GRPC_ADDRESS_URI,
+        LOG_LEVEL,
+        ENABLE_GOOGLE_EVENT_TRACE,
+        ENABLE_RUNTIME_STATISTICS,
+        RUNTIME_STATISTICS_INTERVAL_MS,
+        RUNTIME_STATISTICS_RETENTION_MS,
+        RUNTIME_STATISTICS_MIN_EVENTS,
+        RUNTIME_STATISTICS_MIN_SPAN_MS,
+        RUNTIME_STATISTICS_MAX_SPAN_MS,
+        RUNTIME_STATISTICS_OUTPUT,
+        WorkerConfiguration::getConfigSchema());
 }
 
 SingleNodeWorkerConfiguration SingleNodeWorkerConfiguration::fromConfig(const InstantiatedConfig& config)
 {
-    return {
+    SingleNodeWorkerConfiguration result{
         config.get(DATA_ADDRESS),
         config.get(GRPC_ADDRESS_URI),
         config.get(ENABLE_GOOGLE_EVENT_TRACE),
         WorkerConfiguration::fromConfig(config),
         config.get(LOG_LEVEL)};
+    if (config.get(ENABLE_RUNTIME_STATISTICS))
+    {
+        result.runtimeStatistics = RuntimeStatisticsOptions{
+            .interval = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_INTERVAL_MS)),
+            .retention = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_RETENTION_MS)),
+            .minimumEvents = config.get(RUNTIME_STATISTICS_MIN_EVENTS),
+            .minimumSpan = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_MIN_SPAN_MS)),
+            .maximumSpan = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_MAX_SPAN_MS)),
+            .outputPrefix = config.get(RUNTIME_STATISTICS_OUTPUT)};
+    }
+    return result;
 }
 }

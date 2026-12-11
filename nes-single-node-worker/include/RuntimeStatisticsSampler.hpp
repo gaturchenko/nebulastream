@@ -1,0 +1,121 @@
+/*
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        https://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+*/
+
+#pragma once
+
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <Identifiers/Identifiers.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
+#include <RuntimeStatistics/SinkStatistics.hpp>
+#include <RuntimeStatistics/StatisticsWindow.hpp>
+#include <QueryEngineStatisticListener.hpp>
+
+namespace NES
+{
+
+struct RuntimeStatisticsSamplerConfiguration
+{
+    /// How often the cumulative counters are snapshotted. This only bounds the time resolution of the windows: the
+    /// windows themselves adapt to the rate of their events (see `WindowPolicy`).
+    std::chrono::milliseconds interval{100};
+    /// How long snapshots are kept. Should cover the maximum span of the windows that are read.
+    std::chrono::milliseconds retention{60000};
+    /// The windows the CSV output reports.
+    WindowPolicy window;
+    /// If not empty, every sample is appended to `<prefix>_inference.csv` and `<prefix>_latency.csv`.
+    std::filesystem::path outputPrefix;
+};
+
+/// Snapshots the runtime statistics of a worker's queries periodically and keeps their recent history, from which it
+/// computes statistics over windows that adapt to the rate of each operator.
+/// It learns from the query engine's events when a query has ended, takes a last sample of it, and forgets it.
+class RuntimeStatisticsSampler final : public QueryEngineStatisticListener
+{
+public:
+    RuntimeStatisticsSampler(std::shared_ptr<RuntimeStatisticsRegistry> registry, RuntimeStatisticsSamplerConfiguration configuration);
+    ~RuntimeStatisticsSampler() override;
+
+    RuntimeStatisticsSampler(const RuntimeStatisticsSampler&) = delete;
+    RuntimeStatisticsSampler& operator=(const RuntimeStatisticsSampler&) = delete;
+    RuntimeStatisticsSampler(RuntimeStatisticsSampler&&) = delete;
+    RuntimeStatisticsSampler& operator=(RuntimeStatisticsSampler&&) = delete;
+
+    /// Starts sampling every `interval` on a thread of its own.
+    void start();
+
+    /// Takes one sample of all registered statistics now. Called by the sampling thread, and directly by tests.
+    void sample();
+
+    void onEvent(Event event) override;
+
+    /// The window over the history of an inference operator that `policy` selects, none if it has fewer than two samples.
+    [[nodiscard]] std::optional<StatisticsWindow<InferenceOperatorSnapshot>>
+    inferenceWindow(QueryId queryId, OperatorId operatorId, const WindowPolicy& policy) const;
+
+    /// The window over the latency history of a sink that `policy` selects.
+    [[nodiscard]] std::optional<StatisticsWindow<LatencySnapshot>>
+    latencyWindow(QueryId queryId, PipelineId pipelineId, const WindowPolicy& policy) const;
+
+private:
+    template <typename Statistics, typename Snapshot>
+    struct Series
+    {
+        std::shared_ptr<Statistics> statistics;
+        std::deque<TimedSnapshot<Snapshot>> history;
+    };
+
+    struct QuerySeries
+    {
+        std::map<OperatorId, Series<InferenceOperatorStatistics, InferenceOperatorSnapshot>> inferenceOperators;
+        std::map<PipelineId, Series<SinkStatistics, LatencySnapshot>> sinks;
+    };
+
+    void openOutput();
+    void writeInferenceRow(
+        std::chrono::system_clock::time_point time,
+        QueryId queryId,
+        const Series<InferenceOperatorStatistics, InferenceOperatorSnapshot>& series);
+    void writeLatencyRow(
+        std::chrono::system_clock::time_point time,
+        QueryId queryId,
+        PipelineId pipelineId,
+        const Series<SinkStatistics, LatencySnapshot>& series);
+
+    std::shared_ptr<RuntimeStatisticsRegistry> registry;
+    RuntimeStatisticsSamplerConfiguration configuration;
+
+    mutable std::mutex mutex;
+    std::unordered_map<QueryId, QuerySeries> queries;
+    std::ofstream inferenceOutput;
+    std::ofstream latencyOutput;
+
+    /// The queries that ended since the last sample. Written by the worker threads that report the end.
+    std::mutex endedMutex;
+    std::vector<QueryId> ended;
+
+    std::jthread thread;
+};
+
+}

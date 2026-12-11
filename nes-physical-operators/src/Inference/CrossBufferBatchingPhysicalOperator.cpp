@@ -89,9 +89,10 @@ int8_t* reservedTensorSlotProxy(OperatorHandler* handler, const WorkerThreadId w
     return asBatchHandler(handler)->reservedTensorSlot(worker);
 }
 
-void commitRecordProxy(OperatorHandler* handler, const WorkerThreadId worker, PipelineExecutionContext* pipelineCtx)
+void commitRecordProxy(
+    OperatorHandler* handler, const WorkerThreadId worker, PipelineExecutionContext* pipelineCtx, const Timestamp creationTimestamp)
 {
-    asBatchHandler(handler)->commitRecord(worker, *pipelineCtx);
+    asBatchHandler(handler)->commitRecord(worker, *pipelineCtx, creationTimestamp);
 }
 
 void finishInputBufferProxy(
@@ -144,7 +145,7 @@ void CrossBufferBatchingPhysicalOperator::execute(ExecutionContext& executionCtx
         recordAddress,
         [handler, worker, bufferProvider](const nautilus::val<int8_t*>& fieldSlot, const nautilus::val<uint64_t>& size)
         { return nautilus::invoke(allocateVarSizedProxy, handler, worker, bufferProvider, fieldSlot, size); });
-    nautilus::invoke(commitRecordProxy, handler, worker, executionCtx.pipelineContext);
+    nautilus::invoke(commitRecordProxy, handler, worker, executionCtx.pipelineContext, executionCtx.currentTs);
 }
 
 void CrossBufferBatchingPhysicalOperator::close(ExecutionContext& executionCtx, RecordBuffer&) const

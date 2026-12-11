@@ -15,3 +15,5 @@ add_source_files(nes-executable
         CompiledQueryPlan.cpp
         Pipeline.cpp
 )
+
+add_subdirectory(RuntimeStatistics)

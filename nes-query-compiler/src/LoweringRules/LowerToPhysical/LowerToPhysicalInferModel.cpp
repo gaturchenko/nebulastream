@@ -34,6 +34,7 @@
 #include <Operators/InferModelLogicalOperator.hpp>
 #include <Operators/LogicalOperator.hpp>
 #include <Runtime/Execution/OperatorHandler.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <Schema/Schema.hpp>
 #include <Traits/InferenceBatchingTrait.hpp>
 #include <Traits/InferenceExecutionTrait.hpp>
@@ -41,6 +42,8 @@
 #include <Traits/OutputOriginIdsTrait.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <Util/SchemaFactory.hpp>
+#include <fmt/format.h>
+#include <magic_enum/magic_enum.hpp>
 #include <ErrorHandling.hpp>
 #include <InferModelPhysicalOperator.hpp>
 #include <Inference.hpp>
@@ -98,11 +101,20 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
     const auto physicalInputSchema = createPhysicalOutputSchema(inferModelOp.get().getChildren().at(0).getTraitSet());
 
     const auto batching = logicalOperator.getTraitSet().tryGet<InferenceBatchingTrait>();
+
+    /// Counted only if the worker collects runtime statistics; the operator registers them when its pipeline is set up.
+    auto statistics = std::make_shared<InferenceOperatorStatistics>(
+        logicalOperator.getId(),
+        InferenceOperatorConfiguration{
+            .model = inferModelOp.get().getModel().getName(),
+            .batchSize = batching.has_value() ? batching.value()->batchSize : 1,
+            .execution = fmt::format("{}/{}", magic_enum::enum_name(options.executionMode), magic_enum::enum_name(options.precision))});
+
     if (!batching.has_value())
     {
         NES_DEBUG("Lowering InferModel operator for model '{}' to InferModelPhysicalOperator", inferModelOp.get().getModel().getName())
         const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
-            InferModelPhysicalOperator(std::move(model), std::move(tensors)),
+            InferModelPhysicalOperator(std::move(model), std::move(tensors), std::move(statistics)),
             physicalInputSchema,
             physicalOutputSchema,
             memoryLayoutType,
@@ -123,7 +135,7 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
             inferModelOp.get().getModel().getName(),
             batchSize)
         const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
-            BatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize),
+            BatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
             physicalInputSchema,
             physicalOutputSchema,
             memoryLayoutType,
@@ -161,7 +173,8 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
         handler,
         PhysicalOperatorWrapper::PipelineLocation::EMIT);
     auto inferenceWrapper = std::make_shared<PhysicalOperatorWrapper>(
-        CrossBufferBatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize),
+        CrossBufferBatchInferModelPhysicalOperator(
+            std::move(model), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
         physicalInputSchema,
         physicalOutputSchema,
         memoryLayoutType,

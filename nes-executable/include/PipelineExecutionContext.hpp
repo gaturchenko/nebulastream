@@ -23,6 +23,7 @@
 #include <Runtime/AbstractBufferProvider.hpp>
 #include <Runtime/Execution/OperatorHandler.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 #include <BackpressureManager.hpp>
 #include <ErrorHandling.hpp>
 
@@ -59,6 +60,12 @@ public:
     [[nodiscard]] virtual uint64_t getNumberOfWorkerThreads() const = 0;
     [[nodiscard]] virtual std::shared_ptr<AbstractBufferProvider> getBufferManager() const = 0;
     [[nodiscard]] virtual PipelineId getPipelineId() const = 0;
+
+    /// The query the pipeline belongs to, or INVALID_QUERY_ID if the context does not know it, e.g., in a test.
+    [[nodiscard]] virtual QueryId getQueryId() const { return INVALID_QUERY_ID; }
+
+    /// The registry operators register their runtime statistics with, or null if the worker does not collect them.
+    [[nodiscard]] virtual RuntimeStatisticsRegistry* getRuntimeStatistics() const { return nullptr; }
 
     /// Returns a new external voter of the backpressure manager of the running query.
     /// Call it in `start` and keep the voter while its votes must hold.

@@ -198,6 +198,8 @@ struct DefaultPEC final : PipelineExecutionContext
     size_t numberOfThreads;
     WorkerThreadId threadId;
     PipelineId pipelineId;
+    QueryId queryId;
+    RuntimeStatisticsRegistry* runtimeStatistics;
 
 #ifndef NO_ASSERT
     bool wasRepeated = false;
@@ -207,6 +209,8 @@ struct DefaultPEC final : PipelineExecutionContext
         size_t numberOfThreads,
         WorkerThreadId threadId,
         PipelineId pipelineId,
+        QueryId queryId,
+        RuntimeStatisticsRegistry* runtimeStatistics,
         std::shared_ptr<AbstractBufferProvider> bm,
         const BackpressureManager* backpressure,
         std::function<bool(const TupleBuffer& tb, ContinuationPolicy)> handler,
@@ -218,8 +222,14 @@ struct DefaultPEC final : PipelineExecutionContext
         , numberOfThreads(numberOfThreads)
         , threadId(threadId)
         , pipelineId(pipelineId)
+        , queryId(queryId)
+        , runtimeStatistics(runtimeStatistics)
     {
     }
+
+    [[nodiscard]] QueryId getQueryId() const override { return queryId; }
+
+    [[nodiscard]] RuntimeStatisticsRegistry* getRuntimeStatistics() const override { return runtimeStatistics; }
 
     [[nodiscard]] WorkerThreadId getWorkerThreadId() const override
     {
@@ -397,10 +407,12 @@ public:
     ThreadPool(
         std::shared_ptr<AbstractQueryStatusListener> listener,
         std::shared_ptr<QueryEngineStatisticListener> stats,
+        std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics,
         std::shared_ptr<AbstractBufferProvider> bufferProvider,
         const size_t admissionQueueSize)
         : listener(std::move(listener))
         , statistic(std::move(stats))
+        , runtimeStatistics(std::move(runtimeStatistics))
         , bufferProvider(std::move(bufferProvider))
         , taskQueue(admissionQueueSize)
         , delayedTaskSubmitter([this](Task&& task) noexcept { taskQueue.addInternalTaskNonBlocking(std::move(task)); })
@@ -457,6 +469,8 @@ private:
     /// Order of destruction matters: TaskQueue has to outlive the pool
     std::shared_ptr<AbstractQueryStatusListener> listener;
     std::shared_ptr<QueryEngineStatisticListener> statistic;
+    /// Null if the worker does not collect runtime statistics.
+    std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics;
     std::shared_ptr<AbstractBufferProvider> bufferProvider;
     std::atomic<TaskId::Underlying> taskIdCounter;
 
@@ -493,6 +507,8 @@ bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
             pool.numberOfThreads(),
             WorkerThread::id,
             pipeline->id,
+            pipeline->queryId,
+            pool.runtimeStatistics.get(),
             pool.bufferProvider,
             pipeline->backpressure.get(),
             [&](const TupleBuffer& tupleBuffer, PipelineExecutionContext::ContinuationPolicy continuationPolicy)
@@ -564,6 +580,8 @@ bool ThreadPool::WorkerThread::operator()(StartPipelineTask& startPipeline) cons
             pool.numberOfThreads(),
             WorkerThread::id,
             pipeline->id,
+            pipeline->queryId,
+            pool.runtimeStatistics.get(),
             pool.bufferProvider,
             pipeline->backpressure.get(),
             [](const TupleBuffer&, PipelineExecutionContext::ContinuationPolicy)
@@ -644,6 +662,8 @@ bool ThreadPool::WorkerThread::operator()(StopPipelineTask& stopPipelineTask) co
         pool.numberOfThreads(),
         WorkerThread::id,
         stopPipelineTask.pipeline->id,
+        stopPipelineTask.queryId,
+        pool.runtimeStatistics.get(),
         pool.bufferProvider,
         stopPipelineTask.pipeline->backpressure.get(),
         [&](const TupleBuffer& tupleBuffer, PipelineExecutionContext::ContinuationPolicy policy)
@@ -799,12 +819,15 @@ QueryEngine::QueryEngine(
     std::shared_ptr<QueryEngineStatisticListener> statListener,
     std::shared_ptr<AbstractQueryStatusListener> listener,
     std::shared_ptr<BufferManager> bm,
-    const Host& host)
+    const Host& host,
+    std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics)
     : bufferManager(std::move(bm))
     , statusListener(std::move(listener))
     , statisticListener(std::move(statListener))
     , queryCatalog(std::make_shared<QueryCatalog>())
-    , threadPool(std::make_unique<ThreadPool>(statusListener, statisticListener, bufferManager, config.admissionQueueSize))
+    , threadPool(
+          std::make_unique<ThreadPool>(
+              statusListener, statisticListener, std::move(runtimeStatistics), bufferManager, config.admissionQueueSize))
     , host(host)
 {
     for (size_t i = 0; i < config.numberOfWorkerThreads; ++i)

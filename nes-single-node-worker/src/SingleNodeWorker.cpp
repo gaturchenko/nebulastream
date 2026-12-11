@@ -43,6 +43,7 @@
 #include <NetworkOptions.hpp>
 #include <QueryCompiler.hpp>
 #include <QueryStatus.hpp>
+#include <RuntimeStatisticsSampler.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
 #include <WorkerStatus.hpp>
 #include <scope_guard.hpp>
@@ -68,7 +69,25 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
         listener->addListener(googleTracePrinter);
     }
 
-    nodeEngine = NodeEngineBuilder(configuration.workerConfiguration, copyPtr(listener)).build(host);
+    NodeEngineBuilder builder(configuration.workerConfiguration, copyPtr(listener));
+    if (configuration.runtimeStatistics.has_value())
+    {
+        const auto& options = configuration.runtimeStatistics.value();
+        runtimeStatistics = std::make_shared<RuntimeStatisticsRegistry>();
+        runtimeStatisticsSampler = std::make_shared<RuntimeStatisticsSampler>(
+            runtimeStatistics,
+            RuntimeStatisticsSamplerConfiguration{
+                .interval = options.interval,
+                .retention = options.retention,
+                .window
+                = WindowPolicy{.minimumEvents = options.minimumEvents, .minimumSpan = options.minimumSpan, .maximumSpan = options.maximumSpan},
+                .outputPrefix = options.outputPrefix});
+        /// The sampler learns from the query engine's events when a query has ended.
+        listener->addQueryEngineListener(runtimeStatisticsSampler);
+        builder.setRuntimeStatistics(runtimeStatistics);
+        runtimeStatisticsSampler->start();
+    }
+    nodeEngine = builder.build(host);
     compiler = std::make_unique<QueryCompilation::QueryCompiler>(configuration.workerConfiguration.defaultQueryExecution);
 
     if (!configuration.dataAddress.empty())

@@ -13,6 +13,10 @@
 */
 
 #pragma once
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 #include <Configuration/WorkerConfiguration.hpp>
@@ -24,6 +28,19 @@
 
 namespace NES
 {
+
+/// How the worker samples the runtime statistics of its queries (see RuntimeStatisticsSampler).
+struct RuntimeStatisticsOptions
+{
+    std::chrono::milliseconds interval{100};
+    std::chrono::milliseconds retention{60000};
+    /// The windows of the statistics cover at least `minimumEvents` events and `minimumSpan`, and at most `maximumSpan`.
+    uint64_t minimumEvents = 32;
+    std::chrono::milliseconds minimumSpan{500};
+    std::chrono::milliseconds maximumSpan{30000};
+    /// If not empty, the samples are written to `<outputPrefix>_inference.csv` and `<outputPrefix>_latency.csv`.
+    std::filesystem::path outputPrefix;
+};
 
 struct SingleNodeWorkerConfiguration
 {
@@ -58,6 +75,9 @@ struct SingleNodeWorkerConfiguration
 
     WorkerConfiguration workerConfiguration;
     LogLevel logLevel;
+
+    /// Set if the worker collects runtime statistics of its queries.
+    std::optional<RuntimeStatisticsOptions> runtimeStatistics;
 
     static SingleNodeWorkerConfiguration fromConfig(const InstantiatedConfig& config);
 };

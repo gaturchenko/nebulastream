@@ -196,10 +196,16 @@ uint64_t BatchInferenceOperatorHandler::storeOverflow(
     return batch.buffer.storeChildBuffer(copy).getRawValue();
 }
 
-void BatchInferenceOperatorHandler::commitRecord(const WorkerThreadId worker, PipelineExecutionContext& pipelineCtx)
+void BatchInferenceOperatorHandler::commitRecord(
+    const WorkerThreadId worker, PipelineExecutionContext& pipelineCtx, const Timestamp creationTimestamp)
 {
     auto& state = stateOf(worker, true);
     state.reserved = false;
+    auto oldest = state.batch->oldestCreation.load(std::memory_order_relaxed);
+    while (creationTimestamp.getRawValue() < oldest
+           && !state.batch->oldestCreation.compare_exchange_weak(oldest, creationTimestamp.getRawValue(), std::memory_order_relaxed))
+    {
+    }
     /// Releases the worker's writes to the slot. The commit that completes the batch acquires all of them.
     if (state.batch->committed.fetch_add(1, std::memory_order_acq_rel) + 1 != batchSize)
     {
@@ -282,6 +288,10 @@ BatchInferenceOperatorHandler::Emission BatchInferenceOperatorHandler::prepareEm
     {
         openBatches.remove(batch);
         emission.numberOfRecords = batch->committed.load(std::memory_order_acquire);
+        if (const auto oldest = batch->oldestCreation.load(std::memory_order_relaxed); oldest != Timestamp::INVALID_VALUE)
+        {
+            emission.creationTimestamp = Timestamp(oldest);
+        }
         emission.batch = std::move(batch->buffer);
     }
     const auto watermark = std::max(outputWatermark(), lastEmittedWatermark);
@@ -300,7 +310,7 @@ void BatchInferenceOperatorHandler::emit(Emission emission, PipelineExecutionCon
     tupleBuffer.setChunkNumber(INITIAL_CHUNK_NUMBER);
     tupleBuffer.setLastChunk(true);
     tupleBuffer.setWatermark(emission.watermark);
-    tupleBuffer.setCreationTimestampInMS(Timestamp::nowInMilliseconds());
+    tupleBuffer.setCreationTimestampInMS(emission.creationTimestamp.value_or(Timestamp::nowInMilliseconds()));
     tupleBuffer.setNumberOfTuples(0);
     if (emission.numberOfRecords > 0)
     {

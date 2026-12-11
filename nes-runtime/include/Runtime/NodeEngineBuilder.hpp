@@ -18,6 +18,7 @@
 #include <Identifiers/Identifiers.hpp>
 #include <Listeners/StatisticListener.hpp>
 #include <Runtime/NodeEngine.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 
 namespace NES
 {
@@ -29,10 +30,14 @@ public:
 
     explicit NodeEngineBuilder(const WorkerConfiguration& workerConfiguration, std::shared_ptr<StatisticListener> statisticListener);
 
+    /// Lets the operators of the engine's queries register their runtime statistics with `registry`.
+    NodeEngineBuilder& setRuntimeStatistics(std::shared_ptr<RuntimeStatisticsRegistry> registry);
+
     std::unique_ptr<NodeEngine> build(const Host& host);
 
 private:
     WorkerConfiguration workerConfiguration;
     std::shared_ptr<StatisticListener> statisticsListener;
+    std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics;
 };
 }

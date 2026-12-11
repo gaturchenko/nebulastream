@@ -15,15 +15,18 @@
 #include <Inference/ThreadLocalRuntimeWrapper.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 #include <Identifiers/Identifiers.hpp>
 #include <Interface/PagedVector/PagedVector.hpp>
 #include <Runtime/AbstractBufferProvider.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <ErrorHandling.hpp>
 #include <InferenceRuntime.hpp>
 #include <Model.hpp>
@@ -32,8 +35,9 @@
 namespace NES::detail
 {
 
-ThreadLocalRuntimeWrapper::ThreadLocalRuntimeWrapper(CompiledModel model, const size_t batchSize)
-    : model(std::move(model)), batchSize(batchSize)
+ThreadLocalRuntimeWrapper::ThreadLocalRuntimeWrapper(
+    CompiledModel model, const size_t batchSize, std::shared_ptr<InferenceOperatorStatistics> statistics)
+    : model(std::move(model)), batchSize(batchSize), statistics(std::move(statistics))
 {
     PRECONDITION(batchSize > 0, "Inference batch size must be larger than zero");
 }
@@ -51,9 +55,46 @@ void ThreadLocalRuntimeWrapper::setup(const size_t numThreads)
     overflows.assign(numThreads, {});
 }
 
+void ThreadLocalRuntimeWrapper::registerStatistics(const PipelineExecutionContext& pipelineCtx)
+{
+    auto* registry = pipelineCtx.getRuntimeStatistics();
+    if (statistics == nullptr || registry == nullptr)
+    {
+        return;
+    }
+    statistics->setup(pipelineCtx.getNumberOfWorkerThreads());
+    registry->registerInferenceOperator(pipelineCtx.getQueryId(), statistics);
+    countedStatistics = statistics.get();
+}
+
 InferenceRuntime& ThreadLocalRuntimeWrapper::getHandle(const WorkerThreadId thread)
 {
     return runtimes[thread.getRawValue() % runtimes.size()];
+}
+
+void ThreadLocalRuntimeWrapper::infer(const WorkerThreadId thread, int8_t* input, const uint64_t records)
+{
+    auto& runtime = getHandle(thread);
+    const auto run = [&runtime, input]
+    {
+        if (input == nullptr)
+        {
+            runtime.infer();
+        }
+        else
+        {
+            /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) int8_t* from nautilus back to the runtime's std::byte*
+            runtime.infer(reinterpret_cast<std::byte*>(input));
+        }
+    };
+    if (countedStatistics == nullptr)
+    {
+        run();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    run();
+    countedStatistics->recordCall(thread, records, std::chrono::steady_clock::now() - start);
 }
 
 TupleBuffer* ThreadLocalRuntimeWrapper::getBatch(const WorkerThreadId thread)
@@ -144,6 +185,7 @@ void initBatchBuffer(TupleBuffer& buffer, const AbstractBufferProvider& bufferPr
 void setupRuntimesProxy(ThreadLocalRuntimeWrapper* runtimes, PipelineExecutionContext* pipelineCtx)
 {
     runtimes->setup(pipelineCtx->getNumberOfWorkerThreads());
+    runtimes->registerStatistics(*pipelineCtx);
 }
 
 int8_t* getInputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
@@ -160,13 +202,13 @@ int8_t* getOutputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerTh
 
 void inferProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
 {
-    runtimes->getHandle(thread).infer();
+    runtimes->infer(thread, nullptr, 1);
 }
 
-void inferWithInputProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread, int8_t* input)
+void inferWithInputProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread, int8_t* input, const uint64_t records)
 {
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) int8_t* from nautilus back to the runtime's std::byte*
-    runtimes->getHandle(thread).infer(reinterpret_cast<std::byte*>(input));
+    PRECONDITION(input != nullptr, "the input tensor should not be null");
+    runtimes->infer(thread, input, records);
 }
 
 TupleBuffer* getBatchProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)

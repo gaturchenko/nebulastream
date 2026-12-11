@@ -16,11 +16,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <Runtime/AbstractBufferProvider.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <InferenceRuntime.hpp>
 #include <Model.hpp>
 #include <PipelineExecutionContext.hpp>
@@ -32,13 +34,21 @@ namespace NES::detail
 /// setup) and the thread-local runtime vector. Every runtime is set up for `batchSize` tuples per inference.
 /// For intra-buffer batching it also holds, per worker thread, the PagedVector that gathers the thread's batch and the
 /// full copies of the batch's VARSIZED model inputs that are longer than their tensor slot.
+/// If it has `statistics` and the worker collects runtime statistics, it registers them at setup and counts every model
+/// call of the operator in them.
 struct ThreadLocalRuntimeWrapper
 {
-    ThreadLocalRuntimeWrapper(CompiledModel model, size_t batchSize);
+    ThreadLocalRuntimeWrapper(CompiledModel model, size_t batchSize, std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
 
     void setup(size_t numThreads);
 
+    /// Registers the statistics with the registry of `pipelineCtx`, if both exist, and from then on counts the model calls.
+    void registerStatistics(const PipelineExecutionContext& pipelineCtx);
+
     [[nodiscard]] InferenceRuntime& getHandle(WorkerThreadId thread);
+
+    /// Runs the model of `thread` over `records` records, on `input` if given, otherwise on the runtime's own input buffer.
+    void infer(WorkerThreadId thread, int8_t* input, uint64_t records);
 
     /// The main buffer of the PagedVector that gathers the batch of `thread`. Valid after `resetBatch`.
     [[nodiscard]] TupleBuffer* getBatch(WorkerThreadId thread);
@@ -67,6 +77,9 @@ struct ThreadLocalRuntimeWrapper
     std::vector<InferenceRuntime> runtimes;
     std::vector<std::optional<TupleBuffer>> batches;
     std::vector<std::vector<TupleBuffer>> overflows;
+    std::shared_ptr<InferenceOperatorStatistics> statistics;
+    /// The statistics once they are registered, null while calls are not counted.
+    InferenceOperatorStatistics* countedStatistics = nullptr;
 };
 
 /// Creates the main buffer of an empty PagedVector that holds `batchSize` records of `tupleSize` bytes inline, so a
@@ -84,8 +97,9 @@ void setupRuntimesProxy(ThreadLocalRuntimeWrapper* runtimes, PipelineExecutionCo
 int8_t* getInputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread);
 int8_t* getOutputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread);
 void inferProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread);
-/// Infers with `input`, a batch of the runtime's input size held outside the runtime, instead of its own input buffer.
-void inferWithInputProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread, int8_t* input);
+/// Infers with `input`, a batch of `records` records held outside the runtime and zero-padded to the runtime's input size,
+/// instead of its own input buffer.
+void inferWithInputProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread, int8_t* input, uint64_t records);
 TupleBuffer* getBatchProxy(ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread);
 void resetBatchProxy(
     ThreadLocalRuntimeWrapper* runtimes, WorkerThreadId thread, AbstractBufferProvider* bufferProvider, uint64_t tupleSize);
