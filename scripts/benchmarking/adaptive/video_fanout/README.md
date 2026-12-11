@@ -6,14 +6,18 @@ second inference operator is the stage-1 **fan-out** (objects per frame) times t
 The full two-stage query runs in NES (see below). This directory holds the
 data side, real frames resampled so that the fan-out follows an experiment's schedule, and the stage-1 check.
 
-## What we have learned for the optimizer (2026-12-03)
+## What we have learned for the optimizer (2026-12-03, Pi results 2026-12-10)
 
-The evidence is in the sections below (stage-2 sweep, accuracy, precision knob steps 1-5). Scope: one query, one
-camera (four times of day), the x86 laptop, and model timings on the Raspberry Pi 4; stage-2 weights are interim.
+The evidence is in the sections below (stage-2 sweep, accuracy, precision knob steps 1-5, the Raspberry Pi). Scope:
+one query, one camera (four times of day), the x86 laptop and a Raspberry Pi 4 (the full query and model timings);
+stage-2 weights are interim.
 
 **Overload is predictable.**
-- A one-thread cost profile predicts multi-thread capacity within ~10% (1-8 threads): capacity ~ threads / (per-frame
-  base cost + fan-out x stage-2 cost per crop). Whether a configuration keeps up at a rate can be computed.
+- A one-thread cost profile predicts multi-thread capacity within ~10% (1-8 threads) on x86: capacity ~ threads /
+  (per-frame base cost + fan-out x stage-2 cost per crop). Whether a configuration keeps up at a rate can be computed.
+- On the Pi capacity does not scale linearly with the threads, and fp32 scales worst: 4 threads give 2.3x in fp32
+  and 2.9-3.0x with int8 stage 2. A one-thread profile there needs a per-device scaling factor, and int8's gain grows
+  with the threads (stage 2: 1.38x on 1 thread, 1.76x on 4).
 - The load signal is cheap: stage-2 load = frame rate x fan-out. The fan-out swings 0-18 within seconds (traffic
   lights) and its mean differs by hour (~1 at night, ~12 at noon); the engine observes it as UNNEST's output rows.
 
@@ -25,6 +29,7 @@ camera (four times of day), the x86 laptop, and model timings on the Raspberry P
   Pi stage 1 is slower in int8 (0.85x) and stage 2 gains 1.2-1.9x, depending on the batch size.
 - On x86 batching and int8 compose multiplicatively (DeiT-tiny int8 at b = 4 is 2.7x faster than fp32 at b = 1).
 - So the optimizer needs a cost profile per (model, device), which takes minutes per model to collect.
+- The Pi runs the full query 8-14x slower than the laptop: ~1 frame/s at fan-out 8 on all 4 cores even with int8.
 
 **int8's accuracy cost: free in stage 2, condition-dependent in stage 1.**
 - Stage 2: int8 costs <= 0.01 accuracy at every time of day, so fp32 is dominated there and int8 should be the
@@ -34,14 +39,20 @@ camera (four times of day), the x86 laptop, and model timings on the Raspberry P
 - Accuracy and load are coupled: end-to-end accuracy ~ stage-1 recall x stage-2 accuracy (stage 1 dominates), and a
   stage-1 loss also lowers stage 2's load. An accuracy constraint must be propagated through the query.
 - Here, the hours where stage-1 int8 costs most (night) have the least traffic and don't need it.
-- In the full query int8 stage 1 adds ~0-3% capacity on x86 (unexplained), and it is slower on the Pi: for this query
+- In the full query int8 stage 1 adds ~0-3% capacity on x86 (unexplained) and costs 10-14% on the Pi: for this query
   it is not worth its accuracy cost on either machine.
+- **int8's accuracy profile carried over between the devices; its individual outputs did not.** fp32 stage 1 gives
+  identical detections on x86 and the Pi. int8 stage 1 flips 6-16% of the boxes, so up to 65% of frames get another
+  vehicle count, yet recall and precision stay within ~0.01 of x86. So accuracy may be profiled on one device (one
+  model, two devices so far), but exact int8 results are device-specific: expected test rows, results compared across
+  nodes, and a query moved to another device see other objects. This refines Vulcan's assumption that the hardware
+  does not affect accuracy: true for the aggregate, not for the outputs of quantized models.
 
 **Practical constraints.**
 - Worker memory scales with threads x frame and crop sizes: the default 256 MiB fails at 4 threads. int8 shrinks the
   weights 3-4x but not the frames and crops.
 - Accuracy must be measured in the engine's exact runtime (engine_runtime.py); int8 outputs shift slightly with the
-  batch size, and near-ties flip.
+  batch size and with the device, and near-ties flip. Systests of int8 queries need expected rows per platform.
 
 **Implied decision rule, per operator:** first the levers that cost no accuracy (batching up to what the fan-out
 fills, stage-2 int8 as the default), then those that cost accuracy, ranked by capacity gained per accuracy lost, within
@@ -49,8 +60,10 @@ the query's accuracy budget under the current conditions; undo them with hystere
 below capacity.
 
 **Open:** the cost of a switch (redeploy, compile), hence the hysteresis; latency under a paced rate replay; why int8
-stage 1 adds nothing in the full query; batching under the real, varying fan-out; the end-to-end run on the Pi (needs
-an ARM build of this branch); retrained stage-2 models; the reference's reliability at night.
+stage 1 adds nothing in the full query; batching under the real, varying fan-out; why fp32 scales poorly on the Pi
+(memory bandwidth or the shared L2 cache?) and whether a cost model per device absorbs it; retrained stage-2 models;
+the reference's reliability at night; whether the device independence of int8 accuracy holds for stage 2 and other
+devices.
 
 ## Pieces
 
@@ -77,6 +90,8 @@ an ARM build of this branch); retrained stage-2 models; the reference's reliabil
 | `time_precision.py` | Single-core time of every model in fp32 and int8 per batch size, in the engine's runtime. |
 | `stage2_accuracy.py` | Stage-2 model variants against the SigLIP reference per evaluation window, in the engine's runtime. |
 | `capacity_test.py` | Capacity of the query per precision configuration and worker-thread count, against the cost model. |
+| `compare_devices.py` | Stage-1 accuracy against the reference on x86 and on the Pi, and how much the two devices' detections agree. |
+| `pi/run_capacity.sh`, `pi/run_eval.sh` | Drivers on the Pi (in `~/adaptive`): the capacity test per thread count, and stage-1 detections of the evaluation windows. |
 | `sweep_stage2.py` | Stage-2 cost sweep: constant fan-out k x stage-2 batch size b x DeiT tiny/small, timed with systest `-b` on one worker thread (`single-node-1thread.yaml`); stage-2 cost = full query minus a no-stage-2 baseline. |
 
 ## Data and environment
@@ -524,6 +539,58 @@ sweep (fp32/fp32 497 ms, fp32/int8 290 ms, int8/int8 260 ms). Frames per second,
 - **int8 in stage 1 adds almost nothing in the full query** (+0-3%), although stage 1 alone runs 1.5x faster in
   int8 and the model predicts +12%. Not explained yet; together with its accuracy cost (step 3a), int8 stage 1 is not
   worth it in this query on this machine either.
+
+### On the Raspberry Pi 4 (2026-12-10)
+
+The ARM build of this branch (`scripts/arm-build`, release, libc++ shipped in `lib/`) in `~/adaptive/{bin,lib}` on the
+Pi. systest there needs ovc 2025.3 on PATH (`~/adaptive/venv/bin`), an explicit `--clusterConfig` (the default
+topology path is the build machine's) and `--ignoreDisableConfigFile`; it cannot create its default log directory,
+which is harmless. `video_fanout_stage2.test` passes on the Pi (two-node topology, 200 rows, 141 s).
+
+**Capacity** (`pi/run_capacity.sh 1 2 4`): the step-5 stream and queries, 1.5 GiB worker memory (the Pi has 3.7 GiB),
+not throttled. The int8/int8 query needs its own expected rows, because int8 YOLO finds other vehicles on ARM (76 of
+120 frames have another count; 963 vehicles against 964): `capacity_k8_pi.test` takes them from the Pi's own output.
+systest `-b` writes `BenchmarkResults.json` only if every query passes. Results:
+`~/data/adaptive-baseline/capacity_pi/`. Frames per second (speedup over 1 thread):
+
+| Threads | fp32 / fp32 | fp32 / int8 | int8 / int8 |
+|---|---|---|---|
+| 1 | 0.268 | 0.371 | 0.320 |
+| 2 | 0.473 (1.77x) | 0.693 (1.87x) | 0.599 (1.87x) |
+| 4 | 0.609 (2.27x) | 1.073 (2.89x) | 0.962 (3.00x) |
+
+- The Pi is 8-14x slower than the laptop (4 threads: 7.95 / 13.5 / 13.6 frames/s there).
+- int8 stage 2 gains 1.38x on one thread (x86: 1.70x) and 1.76x on four, because fp32 stops scaling: 2.27x on four
+  threads against 2.9-3.0x with int8 stage 2. A guess: fp32's 3.5x larger weights hit the memory bandwidth or the
+  shared L2 cache. Not checked.
+- int8 stage 1 costs 10-14% capacity, as its model timing (0.85x) predicts.
+
+**Stage-1 accuracy on both devices** (`pi/run_eval.sh` on the step-3a windows, engine runtime, then
+`compare_devices.py`; results `~/data/adaptive-baseline/eval/pi_vs_x86.csv`). Vehicles against the YOLO26x reference,
+x86 / Pi:
+
+| Window | Model | Recall >= 16 px | Precision >= 16 px | Frames with another count | x86 boxes the Pi finds |
+|---|---|---|---|---|---|
+| 00:08 | fp32 | .596 / .596 | .670 / .670 | 0% | 100% |
+| | int8 | .546 / .533 | .715 / .704 | 17% | 88% |
+| | int8 mixed | .551 / .547 | .644 / .647 | 25% | 84% |
+| 07:08 | fp32 | .601 / .601 | .914 / .914 | 0% | 100% |
+| | int8 | .595 / .596 | .922 / .924 | 56% | 94% |
+| | int8 mixed | .598 / .597 | .912 / .913 | 58% | 94% |
+| 12:08 | fp32 | .542 / .542 | .890 / .890 | 0% | 100% |
+| | int8 | .538 / .540 | .900 / .898 | 65% | 94% |
+| | int8 mixed | .538 / .535 | .890 / .891 | 63% | 94% |
+| 18:08 | fp32 | .508 / .508 | .910 / .910 | 0% | 100% |
+| | int8 | .487 / .488 | .906 / .903 | 63% | 93% |
+| | int8 mixed | .494 / .494 | .899 / .898 | 64% | 92% |
+
+- fp32 is device-independent: every box is the same.
+- int8 depends on the device box by box: the kernels differ (x86 has AVX-VNNI integer kernels, the A72 has no int8
+  dot product), and quantization turns their small arithmetic differences into whole rounding steps, which flip
+  detections near the confidence threshold in both directions.
+- The accuracy does not move: recall and precision stay within 0.004 in 7 of 8 int8 cases; plain int8 at night loses
+  0.013 recall on the Pi, within the noise of ~1,200 reference boxes. int8's accuracy cost against fp32 is the same on
+  both devices.
 
 ## Validated
 
