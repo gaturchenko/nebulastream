@@ -96,6 +96,10 @@ public:
     void execute(const TupleBuffer& inputTupleBuffer, PipelineExecutionContext& pipelineExecutionContext) override
     {
         auto* counted = countedStatistics.load(std::memory_order_acquire);
+        if (counted != nullptr)
+        {
+            counted->recordWatermark(pipelineExecutionContext.getWorkerThreadId(), inputTupleBuffer.getWatermark().getRawValue());
+        }
         if (counted != nullptr && inputTupleBuffer.getNumberOfTuples() > 0)
         {
             const auto created = inputTupleBuffer.getCreationTimestampInMS().getRawValue();

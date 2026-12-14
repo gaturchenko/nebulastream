@@ -15,6 +15,8 @@
 #include <BackpressureManager.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +52,12 @@ struct SourceGate
 
     folly::Synchronized<Votes, std::mutex> votes;
     std::condition_variable_any unblocked;
+
+    /// Statistics of the waits of the listener, written while the listener holds the lock of `votes`.
+    std::atomic<uint64_t> blockedWaits{0};
+    std::atomic<uint64_t> blockedNanos{0};
+    /// The steady-clock time in nanoseconds since which the listener waits, zero if it does not wait.
+    std::atomic<int64_t> blockedSince{0};
 
     /// Applies `change` to the votes, and wakes the listener if the source is no longer blocked.
     template <typename Change>
@@ -375,7 +383,14 @@ void BackpressureListener::wait(const std::stop_token& stopToken) const
     {
         return;
     }
+    const auto since = std::chrono::steady_clock::now().time_since_epoch();
+    gate->blockedSince.store(std::chrono::duration_cast<std::chrono::nanoseconds>(since).count(), std::memory_order_relaxed);
+    gate->blockedWaits.fetch_add(1, std::memory_order_relaxed);
     gate->unblocked.wait(votes.as_lock(), stopToken, [&] { return !votes->blocked(); });
+    const auto blocked = std::chrono::steady_clock::now().time_since_epoch() - since;
+    gate->blockedNanos.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(blocked).count()), std::memory_order_relaxed);
+    gate->blockedSince.store(0, std::memory_order_relaxed);
 }
 
 bool BackpressureListener::isBlocked() const
@@ -431,6 +446,27 @@ BackpressureListener BackpressureManager::getListener(const OriginId source) con
     const auto gate = state->gates.find(source);
     INVARIANT(gate != state->gates.end(), "{} is not a source of this query", source);
     return BackpressureListener{gate->second};
+}
+
+std::vector<SourceBackpressureSnapshot> BackpressureManager::blockedTimes() const
+{
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::vector<SourceBackpressureSnapshot> result;
+    result.reserve(state->gates.size());
+    for (const auto& [source, gate] : state->gates)
+    {
+        /// The listener updates the statistics of a wait while it holds the lock, so with the lock they are consistent, and the
+        /// snapshots of a source never decrease.
+        const auto locked = gate->votes.lock();
+        auto blockedNanos = gate->blockedNanos.load(std::memory_order_relaxed);
+        if (const auto since = gate->blockedSince.load(std::memory_order_relaxed); since != 0 && now > since)
+        {
+            blockedNanos += static_cast<uint64_t>(now - since);
+        }
+        result.push_back(
+            {.source = source, .blockedWaits = gate->blockedWaits.load(std::memory_order_relaxed), .blockedNanos = blockedNanos});
+    }
+    return result;
 }
 
 ExternalBackpressureVoter BackpressureManager::newExternalVoter() const

@@ -63,13 +63,14 @@ InferenceOperatorStatistics::InferenceOperatorStatistics(const OperatorId operat
 {
 }
 
-void InferenceOperatorStatistics::setup(const size_t numberOfWorkerThreads)
+void InferenceOperatorStatistics::setup(const size_t numberOfWorkerThreads, const PipelineId pipelineId)
 {
     PRECONDITION(numberOfWorkerThreads > 0, "inference operator statistics need at least one worker thread");
     std::call_once(
         setupOnce,
-        [this, numberOfWorkerThreads]
+        [this, numberOfWorkerThreads, pipelineId]
         {
+            this->pipelineId = pipelineId;
             slots = std::make_unique<Slot[]>(numberOfWorkerThreads);
             numberOfSlots = numberOfWorkerThreads;
         });

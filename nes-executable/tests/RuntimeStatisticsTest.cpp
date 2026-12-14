@@ -17,16 +17,21 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <stop_token>
 #include <thread>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
 #include <RuntimeStatistics/StatisticsWindow.hpp>
+#include <RuntimeStatistics/WorkerStatistics.hpp>
+#include <Time/Timestamp.hpp>
 #include <Util/Logger/LogLevel.hpp>
 #include <Util/Logger/impl/NesLogger.hpp>
 #include <gtest/gtest.h>
+#include <BackpressureManager.hpp>
 #include <BaseUnitTest.hpp>
 
 namespace NES
@@ -105,12 +110,13 @@ TEST_F(RuntimeStatisticsTest, LatencyBucketsAreContiguousAndNarrow)
 TEST_F(RuntimeStatisticsTest, InferenceCountersSumOverWorkers)
 {
     InferenceOperatorStatistics statistics(OperatorId(7), {.model = "deit", .batchSize = 8, .execution = "ACCURACY/DEFAULT"});
-    statistics.setup(2);
+    statistics.setup(2, PipelineId(4));
     statistics.recordCall(WorkerThreadId(0), 8, 4ms);
     statistics.recordCall(WorkerThreadId(1), 3, 2ms);
     statistics.recordCall(WorkerThreadId(3), 1, 1ms); /// Shares the slot of worker 1.
 
     const auto snapshot = statistics.snapshot();
+    EXPECT_EQ(statistics.getPipelineId(), PipelineId(4));
     EXPECT_EQ(snapshot.calls, 3);
     EXPECT_EQ(snapshot.records, 12);
     EXPECT_EQ(snapshot.modelNanos, 7'000'000);
@@ -129,7 +135,7 @@ TEST_F(RuntimeStatisticsTest, InferenceCountersAreConsistentUnderConcurrentWorke
     constexpr size_t workers = 4;
     constexpr size_t callsPerWorker = 10000;
     InferenceOperatorStatistics statistics(OperatorId(1), {});
-    statistics.setup(workers);
+    statistics.setup(workers, PipelineId(1));
     {
         std::vector<std::jthread> threads;
         for (size_t worker = 0; worker < workers; ++worker)
@@ -226,6 +232,105 @@ TEST_F(RuntimeStatisticsTest, RegistryRegistersOnceAndForgetsRemovedQueries)
 
     registry.removeQuery(QueryId(1));
     EXPECT_TRUE(registry.collect().empty());
+
+    auto pipeline = std::make_shared<PipelineStatistics>(PipelineId(3), 1);
+    registry.registerPipeline(QueryId(2), pipeline);
+    registry.registerPipeline(QueryId(2), pipeline);
+    registry.registerBackpressure(QueryId(2), std::make_shared<BackpressureManager>(std::vector{OriginId(1)}, OriginMaps{}));
+    collected = registry.collect();
+    EXPECT_EQ(collected.at(QueryId(2)).pipelines.size(), 1);
+    EXPECT_NE(collected.at(QueryId(2)).backpressure, nullptr);
+}
+
+TEST_F(RuntimeStatisticsTest, PipelineCountersSumOverWorkers)
+{
+    PipelineStatistics statistics(PipelineId(5), 2);
+    statistics.recordTask(WorkerThreadId(0), 100, 3ms);
+    statistics.recordTask(WorkerThreadId(1), 50, 1ms);
+    statistics.recordTask(WorkerThreadId(2), 0, 1ms); /// Shares the slot of worker 0.
+
+    const auto snapshot = statistics.snapshot();
+    EXPECT_EQ(snapshot.tasks, 3);
+    EXPECT_EQ(snapshot.tuples, 150);
+    EXPECT_EQ(snapshot.busyNanos, 5'000'000);
+    EXPECT_EQ((statistics.snapshot() - snapshot).tasks, 0);
+}
+
+TEST_F(RuntimeStatisticsTest, WorkerWindowKeepsTheLatestGauges)
+{
+    WorkerStatistics statistics;
+    statistics.setup(2);
+    int64_t queued = 7;
+    statistics.setGaugeProvider([&queued](WorkerSnapshot& snapshot) { snapshot.queuedInternalTasks = queued; });
+    statistics.startTask(WorkerThreadId(0));
+    statistics.finishTask(WorkerThreadId(0));
+    const auto earlier = statistics.snapshot();
+    EXPECT_EQ(earlier.tasks, 1);
+    EXPECT_EQ(earlier.queuedInternalTasks, 7);
+
+    /// A task in progress counts its elapsed time before it finishes.
+    queued = 3;
+    statistics.startTask(WorkerThreadId(1));
+    std::this_thread::sleep_for(20ms);
+    const auto during = statistics.snapshot() - earlier;
+    EXPECT_EQ(during.tasks, 0);
+    EXPECT_GE(during.busyNanos, 20'000'000);
+    statistics.finishTask(WorkerThreadId(1));
+    const auto delta = statistics.snapshot() - earlier;
+    EXPECT_EQ(delta.tasks, 1);
+    EXPECT_GE(delta.busyNanos, during.busyNanos);
+    EXPECT_EQ(delta.queuedInternalTasks, 3);
+    EXPECT_EQ(delta.availableBuffers, -1);
+
+    statistics.resetGaugeProvider();
+    EXPECT_EQ(statistics.snapshot().queuedInternalTasks, -1);
+}
+
+TEST_F(RuntimeStatisticsTest, SinkWatermarkIsTheMaximumAndAdvancesInWindows)
+{
+    SinkStatistics statistics(PipelineId(3));
+    statistics.setup(2);
+    statistics.recordWatermark(WorkerThreadId(0), 1000);
+    statistics.recordWatermark(WorkerThreadId(1), 1500);
+    statistics.recordWatermark(WorkerThreadId(0), 900); /// Out of order: ignored.
+    statistics.recordWatermark(WorkerThreadId(1), Timestamp::INVALID_VALUE); /// End of stream: ignored.
+    statistics.recordWatermark(WorkerThreadId(1), Timestamp::INFINITE_VALUE);
+    const auto earlier = statistics.snapshot();
+    EXPECT_EQ(earlier.watermark, 1500);
+
+    statistics.recordWatermark(WorkerThreadId(0), 2500);
+    EXPECT_EQ((statistics.snapshot() - earlier).watermark, 1000);
+    EXPECT_EQ((earlier - earlier).watermark, 0);
+}
+
+TEST_F(RuntimeStatisticsTest, BackpressureCountsBlockedTimeIncludingWaitsInProgress)
+{
+    const auto source = OriginId(1);
+    BackpressureManager manager({source}, OriginMaps{});
+    const auto listener = manager.getListener(source);
+    ASSERT_EQ(manager.blockedTimes().size(), 1);
+    EXPECT_EQ(manager.blockedTimes().front().blockedWaits, 0);
+
+    /// Not blocked: a wait returns at once and counts nothing.
+    listener.wait(std::stop_token{});
+    EXPECT_EQ(manager.blockedTimes().front().blockedWaits, 0);
+
+    auto voter = manager.newExternalVoter();
+    voter.applyBackpressureToAll();
+    std::jthread waiting([&listener](const std::stop_token& stopToken) { listener.wait(stopToken); });
+    std::this_thread::sleep_for(100ms);
+
+    const auto during = manager.blockedTimes().front();
+    EXPECT_EQ(during.source, source);
+    EXPECT_EQ(during.blockedWaits, 1);
+    EXPECT_GE(during.blockedNanos, 50'000'000);
+
+    voter.releaseBackpressureToAll();
+    waiting.join();
+    const auto after = manager.blockedTimes().front();
+    EXPECT_EQ(after.blockedWaits, 1);
+    EXPECT_GE(after.blockedNanos, during.blockedNanos);
+    EXPECT_EQ((after - during).blockedWaits, 0);
 }
 
 }

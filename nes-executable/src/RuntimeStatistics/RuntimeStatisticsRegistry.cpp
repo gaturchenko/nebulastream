@@ -22,7 +22,9 @@
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
+#include <BackpressureManager.hpp>
 #include <ErrorHandling.hpp>
 
 namespace NES
@@ -52,6 +54,20 @@ void RuntimeStatisticsRegistry::registerSink(const QueryId queryId, std::shared_
     PRECONDITION(statistics != nullptr, "statistics should not be null");
     const std::scoped_lock lock(mutex);
     addOnce(queries[queryId].sinks, std::move(statistics));
+}
+
+void RuntimeStatisticsRegistry::registerPipeline(const QueryId queryId, std::shared_ptr<PipelineStatistics> statistics)
+{
+    PRECONDITION(statistics != nullptr, "statistics should not be null");
+    const std::scoped_lock lock(mutex);
+    addOnce(queries[queryId].pipelines, std::move(statistics));
+}
+
+void RuntimeStatisticsRegistry::registerBackpressure(const QueryId queryId, std::shared_ptr<const BackpressureManager> backpressure)
+{
+    PRECONDITION(backpressure != nullptr, "backpressure manager should not be null");
+    const std::scoped_lock lock(mutex);
+    queries[queryId].backpressure = std::move(backpressure);
 }
 
 std::unordered_map<QueryId, RuntimeStatisticsRegistry::QueryStatistics> RuntimeStatisticsRegistry::collect() const

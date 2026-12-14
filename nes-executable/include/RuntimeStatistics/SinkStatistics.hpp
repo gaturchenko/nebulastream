@@ -42,6 +42,9 @@ struct LatencySnapshot
     /// The sum of latency times tuples, for the mean.
     uint64_t latencyMillisTimesTuples = 0;
     std::array<uint64_t, NumberOfBuckets> tuplesPerBucket{};
+    /// The largest watermark the sink received, in the milliseconds of event time, zero before the first watermark.
+    /// In terms of a difference of two snapshots, it shows how far the watermark advanced.
+    uint64_t watermark = 0;
 
     [[nodiscard]] uint64_t events() const { return tuples; }
 
@@ -75,6 +78,9 @@ public:
     /// Counts a buffer that carries no creation timestamp.
     void recordUnstampedBuffer(WorkerThreadId worker);
 
+    /// Notes the watermark of a buffer `worker` handed to the sink, of every buffer, also of an empty one.
+    void recordWatermark(WorkerThreadId worker, uint64_t watermark);
+
     [[nodiscard]] LatencySnapshot snapshot() const;
 
     [[nodiscard]] PipelineId getPipelineId() const { return pipelineId; }
@@ -87,6 +93,9 @@ private:
         std::atomic<uint64_t> unstampedBuffers{0};
         std::atomic<uint64_t> latencyMillisTimesTuples{0};
         std::array<std::atomic<uint64_t>, LatencySnapshot::NumberOfBuckets> tuplesPerBucket{};
+        /// The largest watermark of the slot. Only workers that share the slot race on it, which at worst loses an
+        /// advance until their next buffer.
+        std::atomic<uint64_t> watermark{0};
     };
 
     PipelineId pipelineId;

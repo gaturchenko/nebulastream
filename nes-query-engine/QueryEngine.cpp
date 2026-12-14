@@ -37,6 +37,9 @@
 #include <Runtime/Execution/OperatorHandler.hpp>
 #include <Runtime/QueryTerminationType.hpp>
 #include <Runtime/TupleBuffer.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
+#include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
+#include <RuntimeStatistics/WorkerStatistics.hpp>
 #include <Util/AtomicState.hpp>
 #include <fmt/format.h>
 #include <folly/MPMCQueue.h>
@@ -533,7 +536,16 @@ bool ThreadPool::WorkerThread::operator()(WorkTask& task) const
         );
         pool.statistic->onEvent(
             TaskExecutionStart{WorkerThread::id, pipeline->queryId, pipeline->id, taskId, task.buf.getNumberOfTuples()});
-        pipeline->stage->execute(task.buf, pec);
+        if (auto* counted = pipeline->countedStatistics.load(std::memory_order_acquire))
+        {
+            const auto start = std::chrono::steady_clock::now();
+            pipeline->stage->execute(task.buf, pec);
+            counted->recordTask(WorkerThread::id, task.buf.getNumberOfTuples(), std::chrono::steady_clock::now() - start);
+        }
+        else
+        {
+            pipeline->stage->execute(task.buf, pec);
+        }
 
         if (requiresTaskRepetition)
         {
@@ -601,6 +613,12 @@ bool ThreadPool::WorkerThread::operator()(StartPipelineTask& startPipeline) cons
                     "tested");
             });
         pipeline->stage->start(pec);
+        if (pool.runtimeStatistics != nullptr)
+        {
+            pipeline->statistics = std::make_shared<PipelineStatistics>(pipeline->id, pool.numberOfThreads());
+            pool.runtimeStatistics->registerPipeline(pipeline->queryId, pipeline->statistics);
+            pipeline->countedStatistics.store(pipeline->statistics.get(), std::memory_order_release);
+        }
         pool.statistic->onEvent(PipelineStart{WorkerThread::id, startPipeline.queryId, pipeline->id});
         return true;
     }
@@ -730,6 +748,10 @@ bool ThreadPool::WorkerThread::operator()(StartQueryTask& startQuery) const
     ENGINE_LOG_INFO("Start Query Task for Query {}", startQuery.queryId);
     if (auto queryCatalog = startQuery.catalog.lock())
     {
+        if (pool.runtimeStatistics != nullptr && startQuery.queryPlan != nullptr && startQuery.queryPlan->backpressure != nullptr)
+        {
+            pool.runtimeStatistics->registerBackpressure(startQuery.queryId, startQuery.queryPlan->backpressure);
+        }
         queryCatalog->start(startQuery.queryId, std::move(startQuery.queryPlan), pool.listener, pool.statistic, pool, pool);
         pool.statistic->onEvent(QueryStart{WorkerThread::id, startQuery.queryId});
         return true;
@@ -792,11 +814,21 @@ void ThreadPool::addThread(const Host& host)
         {
             WorkerThread::id = WorkerThreadId(WorkerThreadId::INITIAL + id);
             const WorkerThread worker{*this, false};
+            WorkerStatistics* workerStatistics = runtimeStatistics != nullptr ? &runtimeStatistics->getWorkerStatistics() : nullptr;
             while (!stopToken.stop_requested())
             {
                 if (auto task = taskQueue.getNextTaskBlocking(stopToken))
                 {
-                    handleTask(worker, std::move(*task));
+                    if (workerStatistics != nullptr)
+                    {
+                        workerStatistics->startTask(WorkerThread::id);
+                        handleTask(worker, std::move(*task));
+                        workerStatistics->finishTask(WorkerThread::id);
+                    }
+                    else
+                    {
+                        handleTask(worker, std::move(*task));
+                    }
                 }
             }
 
@@ -830,6 +862,25 @@ QueryEngine::QueryEngine(
               statusListener, statisticListener, std::move(runtimeStatistics), bufferManager, config.admissionQueueSize))
     , host(host)
 {
+    if (auto& runtimeStatisticsOfPool = threadPool->runtimeStatistics)
+    {
+        auto& workerStatistics = runtimeStatisticsOfPool->getWorkerStatistics();
+        /// The terminator thread also executes tasks, see `ThreadPool::terminatorThreadId`.
+        workerStatistics.setup(config.numberOfWorkerThreads + 1);
+        workerStatistics.setGaugeProvider(
+            [pool = threadPool.get(), buffers = bufferManager.get()](WorkerSnapshot& snapshot)
+            {
+                snapshot.threads = static_cast<int64_t>(pool->numberOfThreads());
+                snapshot.queuedInternalTasks = static_cast<int64_t>(pool->taskQueue.approximateInternalSize());
+                snapshot.queuedAdmissionTasks = static_cast<int64_t>(pool->taskQueue.approximateAdmissionSize());
+                if (buffers != nullptr)
+                {
+                    snapshot.availableBuffers = static_cast<int64_t>(buffers->getNumberOfAvailableBuffers());
+                    snapshot.pooledBuffers = static_cast<int64_t>(buffers->getNumOfPooledBuffers());
+                    snapshot.unpooledBuffers = static_cast<int64_t>(buffers->getNumOfUnpooledBuffers());
+                }
+            });
+    }
     for (size_t i = 0; i < config.numberOfWorkerThreads; ++i)
     {
         threadPool->addThread(host);
@@ -855,6 +906,11 @@ void QueryEngine::start(std::unique_ptr<ExecutableQueryPlan> executableQueryPlan
 
 QueryEngine::~QueryEngine()
 {
+    if (threadPool->runtimeStatistics != nullptr)
+    {
+        /// The gauges read the thread pool and the buffer manager, which the members destroy after this body.
+        threadPool->runtimeStatistics->getWorkerStatistics().resetGaugeProvider();
+    }
     ThreadPool::WorkerThread::id = ThreadPool::terminatorThreadId;
     queryCatalog->clear();
 }

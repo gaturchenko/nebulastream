@@ -30,14 +30,18 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <unistd.h>
 #include <Identifiers/Identifiers.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
 #include <RuntimeStatistics/StatisticsWindow.hpp>
+#include <RuntimeStatistics/WorkerStatistics.hpp>
 #include <Util/Logger/Logger.hpp>
 #include <Util/Overloaded.hpp>
 #include <fmt/format.h>
+#include <BackpressureManager.hpp>
 #include <ErrorHandling.hpp>
 #include <QueryEngineStatisticListener.hpp>
 
@@ -88,6 +92,25 @@ double perSecond(const uint64_t count, const double seconds)
 {
     return seconds > 0 ? static_cast<double>(count) / seconds : 0.0;
 }
+
+/// The resident memory of this process, -1 if it cannot be read.
+int64_t residentBytes()
+{
+    std::ifstream statm("/proc/self/statm");
+    int64_t sizePages = 0;
+    int64_t residentPages = 0;
+    if (!(statm >> sizePages >> residentPages))
+    {
+        return -1;
+    }
+    return residentPages * static_cast<int64_t>(sysconf(_SC_PAGESIZE));
+}
+
+/// A gauge for the CSV output, empty if it is unknown.
+std::string gauge(const int64_t value)
+{
+    return value < 0 ? std::string{} : std::to_string(value);
+}
 }
 
 RuntimeStatisticsSampler::RuntimeStatisticsSampler(
@@ -136,7 +159,7 @@ void RuntimeStatisticsSampler::openOutput()
         NES_INFO("Writing runtime statistics to {}", path.string());
     };
     open(inferenceOutput, "_inference.csv");
-    inferenceOutput << "time_ms,query,operator,model,batch_size,execution,calls,records,model_ns";
+    inferenceOutput << "time_ms,query,operator,pipeline,model,batch_size,execution,calls,records,model_ns";
     for (size_t bucket = 0; bucket < InferenceOperatorSnapshot::NumberOfBatchBuckets; ++bucket)
     {
         inferenceOutput << ",calls_b" << batchBucketLowerBound(bucket);
@@ -148,8 +171,24 @@ void RuntimeStatisticsSampler::openOutput()
     inferenceOutput << ",window_s,window_sufficient,calls_per_s,records_per_s,mean_batch,model_ms_per_call,concurrency\n";
 
     open(latencyOutput, "_latency.csv");
-    latencyOutput
-        << "time_ms,query,pipeline,buffers,tuples,unstamped_buffers,window_s,window_sufficient,tuples_per_s,mean_ms,p50_ms,p95_ms,p99_ms\n";
+    latencyOutput << "time_ms,query,pipeline,buffers,tuples,unstamped_buffers,window_s,window_sufficient,tuples_per_s,mean_ms,p50_ms,"
+                     "p95_ms,p99_ms,watermark_ms,watermark_lag_ms,watermark_rate\n";
+
+    open(pipelineOutput, "_pipeline.csv");
+    pipelineOutput << "time_ms,query,pipeline,tasks,tuples,busy_ns,window_s,window_sufficient,tasks_per_s,tuples_per_s,busy_cores,"
+                      "us_per_task\n";
+
+    open(backpressureOutput, "_backpressure.csv");
+    backpressureOutput << "time_ms,query,source,blocked_waits,blocked_ns,window_s,blocked_fraction\n";
+
+    open(workerOutput, "_worker.csv");
+    workerOutput << "time_ms,threads,tasks,busy_ns,queued_internal,queued_admission,buffers_available,buffers_pooled,buffers_unpooled,"
+                    "rss_bytes,window_s,window_sufficient,tasks_per_s,utilization\n";
+}
+
+WindowPolicy RuntimeStatisticsSampler::backpressurePolicy() const
+{
+    return {.minimumEvents = 0, .minimumSpan = configuration.window.minimumSpan, .maximumSpan = configuration.window.maximumSpan};
 }
 
 void RuntimeStatisticsSampler::start()
@@ -223,14 +262,37 @@ void RuntimeStatisticsSampler::sample()
             append(series.history, {.time = now, .counters = sink->snapshot()}, configuration.retention);
             writeLatencyRow(wallClock, queryId, sink->getPipelineId(), series);
         }
+        for (const auto& pipeline : statistics.pipelines)
+        {
+            auto& series = query.pipelines[pipeline->getPipelineId()];
+            series.statistics = pipeline;
+            append(series.history, {.time = now, .counters = pipeline->snapshot()}, configuration.retention);
+            writePipelineRow(wallClock, queryId, pipeline->getPipelineId(), series.history);
+        }
+        if (statistics.backpressure != nullptr)
+        {
+            for (const auto& source : statistics.backpressure->blockedTimes())
+            {
+                auto& history = query.sources[source.source];
+                append(history, {.time = now, .counters = source}, configuration.retention);
+                writeBackpressureRow(wallClock, queryId, source.source, history);
+            }
+        }
     }
+    auto workerSnapshot = registry->getWorkerStatistics().snapshot();
+    workerSnapshot.residentBytes = residentBytes();
+    append(worker, {.time = now, .counters = workerSnapshot}, configuration.retention);
+    writeWorkerRow(wallClock);
+
     for (const auto queryId : endedQueries)
     {
         registry->removeQuery(queryId);
         queries.erase(queryId);
     }
-    inferenceOutput.flush();
-    latencyOutput.flush();
+    for (auto* output : {&inferenceOutput, &latencyOutput, &pipelineOutput, &backpressureOutput, &workerOutput})
+    {
+        output->flush();
+    }
 }
 
 void RuntimeStatisticsSampler::writeInferenceRow(
@@ -245,10 +307,11 @@ void RuntimeStatisticsSampler::writeInferenceRow(
     const auto& configurationOfOperator = series.statistics->getConfiguration();
     const auto& counters = series.history.back().counters;
     auto row = fmt::format(
-        "{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{}",
         epochMillis(time),
         queryId,
         series.statistics->getOperatorId(),
+        series.statistics->getPipelineId(),
         csvField(configurationOfOperator.model),
         configurationOfOperator.batchSize,
         csvField(configurationOfOperator.execution),
@@ -314,7 +377,113 @@ void RuntimeStatisticsSampler::writeLatencyRow(
     {
         row += ",,,,,,,";
     }
+    /// The lag is only meaningful if the event time of the query is wall-clock time, e.g., an ingestion timestamp.
+    const auto watermark = counters.watermark;
+    row += watermark == 0 ? std::string{",,"} : fmt::format(",{},{}", watermark, epochMillis(time) - static_cast<int64_t>(watermark));
+    if (const auto window = selectWindow(series.history, configuration.window); window && window->seconds() > 0)
+    {
+        /// Event-time seconds per wall-clock second: below 1, the query falls behind a source that produces in real time.
+        row += fmt::format(",{:.3f}", static_cast<double>(window->delta.watermark) / 1000.0 / window->seconds());
+    }
+    else
+    {
+        row += ",";
+    }
     latencyOutput << row << '\n';
+}
+
+void RuntimeStatisticsSampler::writePipelineRow(
+    const std::chrono::system_clock::time_point time,
+    const QueryId queryId,
+    const PipelineId pipelineId,
+    const std::deque<TimedSnapshot<PipelineSnapshot>>& history)
+{
+    if (!pipelineOutput.is_open())
+    {
+        return;
+    }
+    const auto& counters = history.back().counters;
+    auto row
+        = fmt::format("{},{},{},{},{},{}", epochMillis(time), queryId, pipelineId, counters.tasks, counters.tuples, counters.busyNanos);
+    if (const auto window = selectWindow(history, configuration.window))
+    {
+        const auto& delta = window->delta;
+        const auto seconds = window->seconds();
+        row += fmt::format(
+            ",{:.3f},{},{:.3f},{:.3f},{:.3f},{:.3f}",
+            seconds,
+            window->sufficient ? 1 : 0,
+            perSecond(delta.tasks, seconds),
+            perSecond(delta.tuples, seconds),
+            seconds > 0 ? static_cast<double>(delta.busyNanos) / 1e9 / seconds : 0.0,
+            delta.tasks > 0 ? static_cast<double>(delta.busyNanos) / 1e3 / static_cast<double>(delta.tasks) : 0.0);
+    }
+    else
+    {
+        row += ",,,,,,";
+    }
+    pipelineOutput << row << '\n';
+}
+
+void RuntimeStatisticsSampler::writeBackpressureRow(
+    const std::chrono::system_clock::time_point time,
+    const QueryId queryId,
+    const OriginId source,
+    const std::deque<TimedSnapshot<SourceBackpressureSnapshot>>& history)
+{
+    if (!backpressureOutput.is_open())
+    {
+        return;
+    }
+    const auto& counters = history.back().counters;
+    auto row = fmt::format("{},{},{},{},{}", epochMillis(time), queryId, source, counters.blockedWaits, counters.blockedNanos);
+    if (const auto window = selectWindow(history, backpressurePolicy()))
+    {
+        const auto seconds = window->seconds();
+        row += fmt::format(",{:.3f},{:.4f}", seconds, seconds > 0 ? static_cast<double>(window->delta.blockedNanos) / 1e9 / seconds : 0.0);
+    }
+    else
+    {
+        row += ",,";
+    }
+    backpressureOutput << row << '\n';
+}
+
+void RuntimeStatisticsSampler::writeWorkerRow(const std::chrono::system_clock::time_point time)
+{
+    if (!workerOutput.is_open())
+    {
+        return;
+    }
+    const auto& counters = worker.back().counters;
+    auto row = fmt::format(
+        "{},{},{},{},{},{},{},{},{},{}",
+        epochMillis(time),
+        gauge(counters.threads),
+        counters.tasks,
+        counters.busyNanos,
+        gauge(counters.queuedInternalTasks),
+        gauge(counters.queuedAdmissionTasks),
+        gauge(counters.availableBuffers),
+        gauge(counters.pooledBuffers),
+        gauge(counters.unpooledBuffers),
+        gauge(counters.residentBytes));
+    if (const auto window = selectWindow(worker, configuration.window))
+    {
+        const auto& delta = window->delta;
+        const auto seconds = window->seconds();
+        row += fmt::format(",{:.3f},{},{:.3f},", seconds, window->sufficient ? 1 : 0, perSecond(delta.tasks, seconds));
+        /// Unknown without the gauges, e.g., in the last sample after the query engine was destroyed.
+        if (const auto capacity = seconds * static_cast<double>(counters.threads); capacity > 0)
+        {
+            row += fmt::format("{:.4f}", static_cast<double>(delta.busyNanos) / 1e9 / capacity);
+        }
+    }
+    else
+    {
+        row += ",,,,";
+    }
+    workerOutput << row << '\n';
 }
 
 std::optional<StatisticsWindow<InferenceOperatorSnapshot>>
@@ -332,6 +501,46 @@ RuntimeStatisticsSampler::inferenceWindow(const QueryId queryId, const OperatorI
         return std::nullopt;
     }
     return selectWindow(series->second.history, policy);
+}
+
+std::optional<StatisticsWindow<PipelineSnapshot>>
+RuntimeStatisticsSampler::pipelineWindow(const QueryId queryId, const PipelineId pipelineId, const WindowPolicy& policy) const
+{
+    const std::scoped_lock lock(mutex);
+    const auto query = queries.find(queryId);
+    if (query == queries.end())
+    {
+        return std::nullopt;
+    }
+    const auto series = query->second.pipelines.find(pipelineId);
+    if (series == query->second.pipelines.end())
+    {
+        return std::nullopt;
+    }
+    return selectWindow(series->second.history, policy);
+}
+
+std::optional<StatisticsWindow<SourceBackpressureSnapshot>>
+RuntimeStatisticsSampler::backpressureWindow(const QueryId queryId, const OriginId source, const WindowPolicy& policy) const
+{
+    const std::scoped_lock lock(mutex);
+    const auto query = queries.find(queryId);
+    if (query == queries.end())
+    {
+        return std::nullopt;
+    }
+    const auto history = query->second.sources.find(source);
+    if (history == query->second.sources.end())
+    {
+        return std::nullopt;
+    }
+    return selectWindow(history->second, policy);
+}
+
+std::optional<StatisticsWindow<WorkerSnapshot>> RuntimeStatisticsSampler::workerWindow(const WindowPolicy& policy) const
+{
+    const std::scoped_lock lock(mutex);
+    return selectWindow(worker, policy);
 }
 
 std::optional<StatisticsWindow<LatencySnapshot>>

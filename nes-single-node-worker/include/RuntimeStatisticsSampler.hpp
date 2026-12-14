@@ -27,9 +27,12 @@
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
 #include <RuntimeStatistics/StatisticsWindow.hpp>
+#include <RuntimeStatistics/WorkerStatistics.hpp>
+#include <BackpressureManager.hpp>
 #include <QueryEngineStatisticListener.hpp>
 
 namespace NES
@@ -44,7 +47,7 @@ struct RuntimeStatisticsSamplerConfiguration
     std::chrono::milliseconds retention{60000};
     /// The windows the CSV output reports.
     WindowPolicy window;
-    /// If not empty, every sample is appended to `<prefix>_inference.csv` and `<prefix>_latency.csv`.
+    /// If not empty, every sample is appended to `<prefix>_{inference,latency,pipeline,backpressure,worker}.csv`.
     std::filesystem::path outputPrefix;
 };
 
@@ -78,6 +81,17 @@ public:
     [[nodiscard]] std::optional<StatisticsWindow<LatencySnapshot>>
     latencyWindow(QueryId queryId, PipelineId pipelineId, const WindowPolicy& policy) const;
 
+    /// The window over the history of a pipeline that `policy` selects.
+    [[nodiscard]] std::optional<StatisticsWindow<PipelineSnapshot>>
+    pipelineWindow(QueryId queryId, PipelineId pipelineId, const WindowPolicy& policy) const;
+
+    /// The window over how long backpressure blocked a source of a query that `policy` selects.
+    [[nodiscard]] std::optional<StatisticsWindow<SourceBackpressureSnapshot>>
+    backpressureWindow(QueryId queryId, OriginId source, const WindowPolicy& policy) const;
+
+    /// The window over the history of the worker that `policy` selects. Its gauges are those of the latest sample.
+    [[nodiscard]] std::optional<StatisticsWindow<WorkerSnapshot>> workerWindow(const WindowPolicy& policy) const;
+
 private:
     template <typename Statistics, typename Snapshot>
     struct Series
@@ -90,6 +104,8 @@ private:
     {
         std::map<OperatorId, Series<InferenceOperatorStatistics, InferenceOperatorSnapshot>> inferenceOperators;
         std::map<PipelineId, Series<SinkStatistics, LatencySnapshot>> sinks;
+        std::map<PipelineId, Series<PipelineStatistics, PipelineSnapshot>> pipelines;
+        std::map<OriginId, std::deque<TimedSnapshot<SourceBackpressureSnapshot>>> sources;
     };
 
     void openOutput();
@@ -102,14 +118,32 @@ private:
         QueryId queryId,
         PipelineId pipelineId,
         const Series<SinkStatistics, LatencySnapshot>& series);
+    void writePipelineRow(
+        std::chrono::system_clock::time_point time,
+        QueryId queryId,
+        PipelineId pipelineId,
+        const std::deque<TimedSnapshot<PipelineSnapshot>>& history);
+    void writeBackpressureRow(
+        std::chrono::system_clock::time_point time,
+        QueryId queryId,
+        OriginId source,
+        const std::deque<TimedSnapshot<SourceBackpressureSnapshot>>& history);
+    void writeWorkerRow(std::chrono::system_clock::time_point time);
+
+    /// Backpressure blocks rarely, so its windows are only bounded in time, not in events.
+    [[nodiscard]] WindowPolicy backpressurePolicy() const;
 
     std::shared_ptr<RuntimeStatisticsRegistry> registry;
     RuntimeStatisticsSamplerConfiguration configuration;
 
     mutable std::mutex mutex;
     std::unordered_map<QueryId, QuerySeries> queries;
+    std::deque<TimedSnapshot<WorkerSnapshot>> worker;
     std::ofstream inferenceOutput;
     std::ofstream latencyOutput;
+    std::ofstream pipelineOutput;
+    std::ofstream backpressureOutput;
+    std::ofstream workerOutput;
 
     /// The queries that ended since the last sample. Written by the worker threads that report the end.
     std::mutex endedMutex;

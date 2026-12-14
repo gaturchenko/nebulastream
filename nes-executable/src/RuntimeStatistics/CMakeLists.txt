@@ -12,6 +12,8 @@
 
 add_source_files(nes-executable
         InferenceOperatorStatistics.cpp
+        PipelineStatistics.cpp
         RuntimeStatisticsRegistry.cpp
         SinkStatistics.cpp
+        WorkerStatistics.cpp
 )

@@ -62,7 +62,7 @@ void ThreadLocalRuntimeWrapper::registerStatistics(const PipelineExecutionContex
     {
         return;
     }
-    statistics->setup(pipelineCtx.getNumberOfWorkerThreads());
+    statistics->setup(pipelineCtx.getNumberOfWorkerThreads(), pipelineCtx.getPipelineId());
     registry->registerInferenceOperator(pipelineCtx.getQueryId(), statistics);
     countedStatistics = statistics.get();
 }

@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <Identifiers/Identifiers.hpp>
+#include <Time/Timestamp.hpp>
 #include <ErrorHandling.hpp>
 
 namespace NES
@@ -68,6 +69,7 @@ LatencySnapshot LatencySnapshot::operator-(const LatencySnapshot& earlier) const
     {
         delta.tuplesPerBucket.at(bucket) = tuplesPerBucket.at(bucket) - earlier.tuplesPerBucket.at(bucket);
     }
+    delta.watermark = watermark > earlier.watermark ? watermark - earlier.watermark : 0;
     return delta;
 }
 
@@ -141,6 +143,21 @@ void SinkStatistics::recordUnstampedBuffer(const WorkerThreadId worker)
     slots[worker.getRawValue() % numberOfSlots].unstampedBuffers.fetch_add(1, std::memory_order_relaxed);
 }
 
+void SinkStatistics::recordWatermark(const WorkerThreadId worker, const uint64_t watermark)
+{
+    PRECONDITION(numberOfSlots > 0, "sink statistics were not set up");
+    /// The last buffers of a query may carry the invalid or the infinite watermark, which are no progress of event time.
+    if (watermark == Timestamp::INVALID_VALUE || watermark == Timestamp::INFINITE_VALUE)
+    {
+        return;
+    }
+    auto& slot = slots[worker.getRawValue() % numberOfSlots];
+    if (watermark > slot.watermark.load(std::memory_order_relaxed))
+    {
+        slot.watermark.store(watermark, std::memory_order_relaxed);
+    }
+}
+
 LatencySnapshot SinkStatistics::snapshot() const
 {
     LatencySnapshot result;
@@ -155,6 +172,7 @@ LatencySnapshot SinkStatistics::snapshot() const
         {
             result.tuplesPerBucket.at(bucket) += slot.tuplesPerBucket.at(bucket).load(std::memory_order_relaxed);
         }
+        result.watermark = std::max(result.watermark, slot.watermark.load(std::memory_order_relaxed));
     }
     return result;
 }

@@ -72,8 +72,8 @@ class InferenceOperatorStatistics
 public:
     InferenceOperatorStatistics(OperatorId operatorId, InferenceOperatorConfiguration configuration);
 
-    /// Prepares the counters of `numberOfWorkerThreads` workers.
-    void setup(size_t numberOfWorkerThreads);
+    /// Prepares the counters of `numberOfWorkerThreads` workers, for the operator in pipeline `pipelineId`.
+    void setup(size_t numberOfWorkerThreads, PipelineId pipelineId);
 
     /// Counts one model call of `worker` over `records` records, padding excluded, that took `modelTime`.
     void recordCall(WorkerThreadId worker, uint64_t records, std::chrono::nanoseconds modelTime);
@@ -82,6 +82,9 @@ public:
     [[nodiscard]] InferenceOperatorSnapshot snapshot() const;
 
     [[nodiscard]] OperatorId getOperatorId() const { return operatorId; }
+
+    /// The pipeline whose tasks call the model, INVALID before `setup`.
+    [[nodiscard]] PipelineId getPipelineId() const { return pipelineId; }
 
     [[nodiscard]] const InferenceOperatorConfiguration& getConfiguration() const { return configuration; }
 
@@ -97,6 +100,7 @@ private:
 
     OperatorId operatorId;
     InferenceOperatorConfiguration configuration;
+    PipelineId pipelineId = INVALID<PipelineId>;
     std::once_flag setupOnce;
     /// Indexed by worker thread id modulo their number.
     /// Two workers that share a slot only contend on it, as every counter is incremented atomically.
