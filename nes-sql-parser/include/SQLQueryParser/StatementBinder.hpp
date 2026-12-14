@@ -211,6 +211,8 @@ struct CreateModelStatement
     /// From SET (n AS INFERENCE.BATCH_SIZE): the inference batch size of every operator that uses the model. Unset means
     /// unbatched for now; it is kept apart from an explicit 1 so that an adaptive optimizer can later decide it.
     std::optional<uint64_t> batchSize;
+    /// From SET ('field' AS INFERENCE.CONFIDENCE): the output field that holds the model's confidence in its output.
+    std::optional<std::string> confidenceField;
 };
 
 struct ShowModelsStatement

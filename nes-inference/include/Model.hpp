@@ -235,6 +235,9 @@ struct ModelSettings
     /// Inference batch size of every operator that uses the model; 1 disables batching. Unset currently runs unbatched as
     /// well, but stays distinct from an explicit 1 so that an adaptive optimizer can later choose the size itself.
     std::optional<uint64_t> batchSize;
+    /// The output field that holds the model's confidence in its output, e.g., must be a scalar FLOAT32 output.
+    /// The runtime statistics of the operators that use the model include the distribution of the confidence.
+    std::optional<std::string> confidenceField;
 
     bool operator==(const ModelSettings&) const = default;
 };

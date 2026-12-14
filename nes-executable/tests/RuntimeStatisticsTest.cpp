@@ -15,8 +15,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <thread>
 #include <vector>
@@ -109,8 +112,10 @@ TEST_F(RuntimeStatisticsTest, LatencyBucketsAreContiguousAndNarrow)
 
 TEST_F(RuntimeStatisticsTest, InferenceCountersSumOverWorkers)
 {
-    InferenceOperatorStatistics statistics(OperatorId(7), {.model = "deit", .batchSize = 8, .execution = "ACCURACY/DEFAULT"});
-    statistics.setup(2, PipelineId(4));
+    InferenceOperatorStatistics statistics(
+        OperatorId(7), {.model = "deit", .batchSize = 8, .execution = "ACCURACY/DEFAULT", .confidence = std::nullopt});
+    statistics.setup(2);
+    statistics.setPipelineId(PipelineId(4));
     statistics.recordCall(WorkerThreadId(0), 8, 4ms);
     statistics.recordCall(WorkerThreadId(1), 3, 2ms);
     statistics.recordCall(WorkerThreadId(3), 1, 1ms); /// Shares the slot of worker 1.
@@ -135,7 +140,7 @@ TEST_F(RuntimeStatisticsTest, InferenceCountersAreConsistentUnderConcurrentWorke
     constexpr size_t workers = 4;
     constexpr size_t callsPerWorker = 10000;
     InferenceOperatorStatistics statistics(OperatorId(1), {});
-    statistics.setup(workers, PipelineId(1));
+    statistics.setup(workers);
     {
         std::vector<std::jthread> threads;
         for (size_t worker = 0; worker < workers; ++worker)
@@ -240,6 +245,52 @@ TEST_F(RuntimeStatisticsTest, RegistryRegistersOnceAndForgetsRemovedQueries)
     collected = registry.collect();
     EXPECT_EQ(collected.at(QueryId(2)).pipelines.size(), 1);
     EXPECT_NE(collected.at(QueryId(2)).backpressure, nullptr);
+}
+
+TEST_F(RuntimeStatisticsTest, ConfidencesAreReadFromTheOutputTensor)
+{
+    /// Outputs (label FLOAT32, prob FLOAT32): the confidence is the second float of every 8-byte slot.
+    InferenceOperatorStatistics statistics(
+        OperatorId(1),
+        {.model = "",
+         .batchSize = 4,
+         .execution = "",
+         .confidence = ConfidenceLocation{.field = "PROB", .offset = sizeof(float), .stride = 8}});
+    statistics.setup(1);
+    const std::vector<float> output{
+        3.0F, 0.95F, 1.0F, 0.3F, 2.0F, 1.0F, 0.0F, std::numeric_limits<float>::quiet_NaN(), 7.0F, 0.42F /* padding */};
+    std::vector<int8_t> tensor(output.size() * sizeof(float));
+    std::memcpy(tensor.data(), output.data(), tensor.size());
+    statistics.recordConfidences(WorkerThreadId(0), tensor.data(), 4);
+
+    const auto snapshot = statistics.snapshot();
+    EXPECT_EQ(snapshot.confidences, 3);
+    EXPECT_EQ(snapshot.invalidConfidences, 1);
+    EXPECT_NEAR(snapshot.meanConfidence(), (0.95 + 0.3 + 1.0) / 3, 1e-6);
+    EXPECT_EQ(snapshot.confidencesPerBucket.at(confidenceBucket(0.3F)), 1);
+    EXPECT_EQ(snapshot.confidencesPerBucket.back(), 2); /// 0.95 and 1.0.
+    EXPECT_NEAR(snapshot.fractionBelow(0.5), 1.0 / 3, 1e-9);
+    EXPECT_GE(snapshot.confidenceQuantile(0.1), 0.3);
+    EXPECT_LT(snapshot.confidenceQuantile(0.1), 0.35);
+    EXPECT_GE(snapshot.confidenceQuantile(0.9), 0.95);
+
+    /// Without a confidence field, nothing is read.
+    InferenceOperatorStatistics without(OperatorId(2), {});
+    without.setup(1);
+    without.recordConfidences(WorkerThreadId(0), tensor.data(), 4);
+    EXPECT_EQ(without.snapshot().confidences, 0);
+}
+
+TEST_F(RuntimeStatisticsTest, GatheredBatchesCountPartialOnes)
+{
+    InferenceOperatorStatistics statistics(OperatorId(1), {.model = "", .batchSize = 4, .execution = "", .confidence = std::nullopt});
+    statistics.setup(1);
+    statistics.recordGatheredBatch(WorkerThreadId(0), 4, 10ms);
+    statistics.recordGatheredBatch(WorkerThreadId(0), 2, 30ms);
+    const auto snapshot = statistics.snapshot();
+    EXPECT_EQ(snapshot.gatheredBatches, 2);
+    EXPECT_EQ(snapshot.partialBatches, 1);
+    EXPECT_EQ(snapshot.gatherNanos, 40'000'000);
 }
 
 TEST_F(RuntimeStatisticsTest, PipelineCountersSumOverWorkers)

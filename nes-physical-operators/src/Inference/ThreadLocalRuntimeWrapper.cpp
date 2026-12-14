@@ -62,7 +62,8 @@ void ThreadLocalRuntimeWrapper::registerStatistics(const PipelineExecutionContex
     {
         return;
     }
-    statistics->setup(pipelineCtx.getNumberOfWorkerThreads(), pipelineCtx.getPipelineId());
+    statistics->setup(pipelineCtx.getNumberOfWorkerThreads());
+    statistics->setPipelineId(pipelineCtx.getPipelineId());
     registry->registerInferenceOperator(pipelineCtx.getQueryId(), statistics);
     countedStatistics = statistics.get();
 }
@@ -95,6 +96,8 @@ void ThreadLocalRuntimeWrapper::infer(const WorkerThreadId thread, int8_t* input
     const auto start = std::chrono::steady_clock::now();
     run();
     countedStatistics->recordCall(thread, records, std::chrono::steady_clock::now() - start);
+    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the runtime's std::byte* as the int8_t* the statistics read
+    countedStatistics->recordConfidences(thread, reinterpret_cast<const int8_t*>(runtime.getOutputData()), records);
 }
 
 TupleBuffer* ThreadLocalRuntimeWrapper::getBatch(const WorkerThreadId thread)

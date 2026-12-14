@@ -528,13 +528,21 @@ TEST_F(StatementBinderTest, BindCreateModelOptions)
     ASSERT_TRUE(lowerCase.has_value());
     EXPECT_EQ(std::get<CreateModelStatement>(*lowerCase).batchSize, 1);
 
+    const auto withConfidence = binder->parseAndBindSingle(prefix + " SET (4 AS INFERENCE.BATCH_SIZE, 'o1' AS INFERENCE.CONFIDENCE)");
+    ASSERT_TRUE(withConfidence.has_value()) << withConfidence.error().what();
+    EXPECT_EQ(std::get<CreateModelStatement>(*withConfidence).batchSize, 4);
+    EXPECT_EQ(std::get<CreateModelStatement>(*withConfidence).confidenceField, "o1");
+    EXPECT_FALSE(std::get<CreateModelStatement>(*withoutOptions).confidenceField.has_value());
+
     for (const auto* const invalid :
          {" SET (0 AS INFERENCE.BATCH_SIZE)",
           " SET (-2 AS INFERENCE.BATCH_SIZE)",
           " SET ('8' AS INFERENCE.BATCH_SIZE)",
           " SET (2.5 AS INFERENCE.BATCH_SIZE)",
           " SET (8 AS INFERENCE.BATCHSIZE)",
-          " SET (8 AS SLO.BATCH_SIZE)"})
+          " SET (8 AS SLO.BATCH_SIZE)",
+          " SET (1 AS INFERENCE.CONFIDENCE)",
+          " SET ('' AS INFERENCE.CONFIDENCE)"})
     {
         EXPECT_FALSE(binder->parseAndBindSingle(prefix + invalid).has_value()) << invalid;
     }

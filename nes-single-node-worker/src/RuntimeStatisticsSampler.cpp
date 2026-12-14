@@ -168,7 +168,14 @@ void RuntimeStatisticsSampler::openOutput()
     {
         inferenceOutput << ",model_ns_b" << batchBucketLowerBound(bucket);
     }
-    inferenceOutput << ",window_s,window_sufficient,calls_per_s,records_per_s,mean_batch,model_ms_per_call,concurrency\n";
+    inferenceOutput << ",window_s,window_sufficient,calls_per_s,records_per_s,mean_batch,model_ms_per_call,concurrency";
+    /// Confidence and gathering: cumulative counters, then their windowed statistics.
+    inferenceOutput << ",confidence_field,confidences,invalid_confidences,gathered_batches,partial_batches,gather_ns";
+    for (size_t bucket = 0; bucket < InferenceOperatorSnapshot::NumberOfConfidenceBuckets; ++bucket)
+    {
+        inferenceOutput << fmt::format(",conf_b{:02}", bucket * 100 / InferenceOperatorSnapshot::NumberOfConfidenceBuckets);
+    }
+    inferenceOutput << ",conf_mean,conf_p10,conf_p50,conf_below_50,gather_ms_mean\n";
 
     open(latencyOutput, "_latency.csv");
     latencyOutput << "time_ms,query,pipeline,buffers,tuples,unstamped_buffers,window_s,window_sufficient,tuples_per_s,mean_ms,p50_ms,"
@@ -343,6 +350,43 @@ void RuntimeStatisticsSampler::writeInferenceRow(
     else
     {
         row += ",,,,,,,";
+    }
+    const auto& confidence = configurationOfOperator.confidence;
+    row += fmt::format(
+        ",{},{},{},{},{},{}",
+        confidence.has_value() ? csvField(confidence->field) : std::string{},
+        counters.confidences,
+        counters.invalidConfidences,
+        counters.gatheredBatches,
+        counters.partialBatches,
+        counters.gatherNanos);
+    for (const auto confidences : counters.confidencesPerBucket)
+    {
+        row += fmt::format(",{}", confidences);
+    }
+    const auto window = selectWindow(series.history, configuration.window);
+    if (window.has_value() && window->delta.confidences > 0)
+    {
+        const auto& delta = window->delta;
+        row += fmt::format(
+            ",{:.4f},{:.4f},{:.4f},{:.4f}",
+            delta.meanConfidence(),
+            delta.confidenceQuantile(0.1),
+            delta.confidenceQuantile(0.5),
+            delta.fractionBelow(0.5));
+    }
+    else
+    {
+        row += ",,,,";
+    }
+    if (window.has_value() && window->delta.gatheredBatches > 0)
+    {
+        row += fmt::format(
+            ",{:.3f}", static_cast<double>(window->delta.gatherNanos) / 1e6 / static_cast<double>(window->delta.gatheredBatches));
+    }
+    else
+    {
+        row += ",";
     }
     inferenceOutput << row << '\n';
 }

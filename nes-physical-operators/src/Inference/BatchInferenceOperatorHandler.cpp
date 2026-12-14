@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -67,11 +68,13 @@ BatchInferenceOperatorHandler::BatchInferenceOperatorHandler(
     const OriginId outputOriginId,
     const uint64_t batchSize,
     const uint64_t tupleSize,
-    const uint64_t inputTupleSize)
+    const uint64_t inputTupleSize,
+    std::shared_ptr<InferenceOperatorStatistics> statistics)
     : outputOriginId(outputOriginId)
     , batchSize(batchSize)
     , tupleSize(tupleSize)
     , inputTupleSize(inputTupleSize)
+    , statistics(std::move(statistics))
     , watermarkProcessor(std::make_unique<MultiOriginWatermarkProcessor>(inputOriginIds))
 {
     PRECONDITION(batchSize > 1, "Cross-buffer batching needs a batch size above 1, got {}", batchSize);
@@ -84,6 +87,10 @@ void BatchInferenceOperatorHandler::setup(const uint64_t numberOfWorkerThreads)
     if (workers.size() < numberOfWorkerThreads)
     {
         workers.resize(numberOfWorkerThreads);
+    }
+    if (statistics != nullptr)
+    {
+        statistics->setup(numberOfWorkerThreads);
     }
 }
 
@@ -292,6 +299,7 @@ BatchInferenceOperatorHandler::Emission BatchInferenceOperatorHandler::prepareEm
         {
             emission.creationTimestamp = Timestamp(oldest);
         }
+        emission.gatherTime = std::chrono::steady_clock::now() - batch->started;
         emission.batch = std::move(batch->buffer);
     }
     const auto watermark = std::max(outputWatermark(), lastEmittedWatermark);
@@ -321,6 +329,11 @@ void BatchInferenceOperatorHandler::emit(Emission emission, PipelineExecutionCon
             pagedVector.incrementNumberOfRecords();
         }
         tupleBuffer.setNumberOfTuples(emission.numberOfRecords);
+    }
+
+    if (statistics != nullptr && emission.gatherTime.has_value() && pipelineCtx.getRuntimeStatistics() != nullptr)
+    {
+        statistics->recordGatheredBatch(pipelineCtx.getWorkerThreadId(), emission.numberOfRecords, *emission.gatherTime);
     }
 
     NES_TRACE(
