@@ -32,8 +32,8 @@ namespace NES
 {
 
 InferModelPhysicalOperator::InferModelPhysicalOperator(
-    CompiledModel model, ModelTensorAccess tensors, std::shared_ptr<InferenceOperatorStatistics> statistics)
-    : threadLocal(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), 1, std::move(statistics)))
+    InferenceVariants variants, ModelTensorAccess tensors, std::shared_ptr<InferenceOperatorStatistics> statistics)
+    : threadLocal(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(variants), 1, std::move(statistics)))
     , tensors(std::move(tensors))
 {
 }
@@ -48,12 +48,13 @@ void InferModelPhysicalOperator::setup(ExecutionContext& executionCtx, Compilati
 void InferModelPhysicalOperator::execute(ExecutionContext& ctx, Record& record) const
 {
     const auto runtime = nautilus::val<detail::ThreadLocalRuntimeWrapper*>(threadLocal.get());
-    const auto inputBuffer = nautilus::invoke(detail::getInputTensorProxy, runtime, ctx.workerThreadId);
+    const auto inputBuffer = nautilus::invoke(detail::getStagingTensorProxy, runtime, ctx.workerThreadId);
     tensors.writeInput(record, inputBuffer);
 
-    nautilus::invoke(detail::inferProxy, runtime, ctx.workerThreadId);
-
-    const auto outputBuffer = nautilus::invoke(detail::getOutputTensorProxy, runtime, ctx.workerThreadId);
+    /// Unbatched inference only switches models, so the chunk is always the one record.
+    [[maybe_unused]] const auto chunk = nautilus::invoke(detail::beginBatchProxy, runtime, ctx.workerThreadId);
+    const auto outputBuffer
+        = nautilus::invoke(detail::inferChunkProxy, runtime, ctx.workerThreadId, inputBuffer, nautilus::val<uint64_t>(1));
     tensors.readOutput(ctx, record, outputBuffer);
 
     executeChild(ctx, record);

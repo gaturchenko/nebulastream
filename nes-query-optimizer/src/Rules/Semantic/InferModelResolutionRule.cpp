@@ -14,8 +14,10 @@
 
 #include <Rules/Semantic/InferModelResolutionRule.hpp>
 
+#include <optional>
 #include <ranges>
 #include <set>
+#include <string>
 #include <string_view>
 #include <typeindex>
 #include <typeinfo>
@@ -53,8 +55,12 @@ LogicalPlan InferModelResolutionRule::apply(const LogicalPlan& queryPlan) const
                     std::ranges::size(children) == 1,
                     "Expected InferModelName Logical Operator to have one child, but has {}",
                     std::ranges::size(children));
+                auto model = catalog->getModel(modelName);
+                /// The variant travels with the operator, so the worker can switch to it on its own.
+                auto int8Variant
+                    = model.getSettings().int8Variant.transform([this](const std::string& name) { return catalog->getModel(name); });
                 return LogicalOperator{
-                    TypedLogicalOperator<InferModelLogicalOperator>{catalog->getModel(modelName), std::move(children.at(0))}};
+                    TypedLogicalOperator<InferModelLogicalOperator>{std::move(model), std::move(int8Variant), std::move(children.at(0))}};
             }
             return op.withChildren(std::move(children));
         }};

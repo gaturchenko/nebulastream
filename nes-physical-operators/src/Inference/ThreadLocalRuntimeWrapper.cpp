@@ -21,12 +21,15 @@
 #include <cstring>
 #include <memory>
 #include <utility>
+#include <vector>
+#include <Util/Logger/Logger.hpp>
 
 #include <Identifiers/Identifiers.hpp>
 #include <Interface/PagedVector/PagedVector.hpp>
 #include <Runtime/AbstractBufferProvider.hpp>
 #include <Runtime/TupleBuffer.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
+#include <RuntimeStatistics/ProcessMemory.hpp>
 #include <ErrorHandling.hpp>
 #include <InferenceRuntime.hpp>
 #include <Model.hpp>
@@ -35,21 +38,98 @@
 namespace NES::detail
 {
 
-ThreadLocalRuntimeWrapper::ThreadLocalRuntimeWrapper(
-    CompiledModel model, const size_t batchSize, std::shared_ptr<InferenceOperatorStatistics> statistics)
-    : model(std::move(model)), batchSize(batchSize), statistics(std::move(statistics))
+std::vector<uint64_t> candidateBatchSizesFor(const uint64_t maxBatchSize)
 {
-    PRECONDITION(batchSize > 0, "Inference batch size must be larger than zero");
+    std::vector<uint64_t> candidates;
+    for (uint64_t batchSize = 1; batchSize < maxBatchSize; batchSize *= 2)
+    {
+        if (maxBatchSize % batchSize == 0)
+        {
+            candidates.push_back(batchSize);
+        }
+    }
+    candidates.push_back(maxBatchSize);
+    return candidates;
+}
+
+ThreadLocalRuntimeWrapper::ThreadLocalRuntimeWrapper(
+    InferenceVariants variants, const size_t maxBatchSize, std::shared_ptr<InferenceOperatorStatistics> statistics)
+    : variants(std::move(variants))
+    , maxBatchSize(maxBatchSize)
+    , candidateBatchSizes(candidateBatchSizesFor(maxBatchSize))
+    , statistics(std::move(statistics))
+{
+    PRECONDITION(maxBatchSize > 0, "Inference batch size must be larger than zero");
+    if (this->variants.activeBatchSize == nullptr)
+    {
+        this->variants.activeBatchSize = std::make_shared<std::atomic<uint64_t>>(maxBatchSize);
+    }
+    this->variants.activeBatchSize->store(maxBatchSize);
+}
+
+ThreadLocalRuntimeWrapper::~ThreadLocalRuntimeWrapper() = default;
+
+ThreadLocalRuntimeWrapper::RuntimeSet::~RuntimeSet()
+{
+    runtimes.clear();
+    if (onRelease)
+    {
+        try
+        {
+            onRelease();
+        }
+        catch (...)
+        {
+            tryLogCurrentException();
+        }
+    }
+}
+
+std::shared_ptr<InferenceSwitchLog> ThreadLocalRuntimeWrapper::getSwitchLog() const
+{
+    return switchLog;
+}
+
+std::shared_ptr<ThreadLocalRuntimeWrapper::RuntimeSet> ThreadLocalRuntimeWrapper::compile(const InferenceSetting setting) const
+{
+    const auto& model = setting.int8 ? variants.int8Variant.value() : variants.model;
+    auto set = std::make_shared<RuntimeSet>();
+    set->setting = setting;
+    set->runtimes.reserve(numberOfThreads);
+    for (size_t thread = 0; thread < numberOfThreads; ++thread)
+    {
+        set->runtimes.emplace_back();
+        set->runtimes.back().setup(model, setting.batchSize);
+    }
+    return set;
 }
 
 void ThreadLocalRuntimeWrapper::setup(const size_t numThreads)
 {
-    runtimes.clear();
-    runtimes.reserve(numThreads);
-    for (size_t i = 0; i < numThreads; ++i)
+    PRECONDITION(numThreads > 0, "Inference needs at least one worker thread");
+    numberOfThreads = numThreads;
+    const auto residentBefore = residentMemoryBytes();
+    const auto start = std::chrono::steady_clock::now();
+    auto initial = compile({.batchSize = maxBatchSize, .int8 = false});
+    switchLog->push(
+        {.kind = InferenceSwitchEvent::Kind::Initial,
+         .from = initial->setting,
+         .to = initial->setting,
+         .runtimes = numThreads,
+         .time = std::chrono::system_clock::now(),
+         .duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start),
+         .residentBytesBefore = residentBefore,
+         .residentBytesAfter = residentMemoryBytes()});
     {
-        runtimes.emplace_back();
-        runtimes.back().setup(model, batchSize);
+        const std::scoped_lock lock(activeMutex);
+        active = std::move(initial);
+    }
+    generation.fetch_add(1);
+    threads = std::vector<ThreadState>(numThreads);
+    for (auto& state : threads)
+    {
+        /// NOLINTNEXTLINE(modernize-avoid-c-arrays) dynamic byte buffer requires array form
+        state.staging = std::make_unique<std::byte[]>(maxBatchSize * variants.model.inputSize());
     }
     batches.assign(numThreads, std::nullopt);
     overflows.assign(numThreads, {});
@@ -65,39 +145,173 @@ void ThreadLocalRuntimeWrapper::registerStatistics(const PipelineExecutionContex
     statistics->setup(pipelineCtx.getNumberOfWorkerThreads());
     statistics->setPipelineId(pipelineCtx.getPipelineId());
     registry->registerInferenceOperator(pipelineCtx.getQueryId(), statistics);
+    registry->registerInferenceControl(pipelineCtx.getQueryId(), weak_from_this());
     countedStatistics = statistics.get();
 }
 
-InferenceRuntime& ThreadLocalRuntimeWrapper::getHandle(const WorkerThreadId thread)
+ThreadLocalRuntimeWrapper::ThreadState& ThreadLocalRuntimeWrapper::stateOf(const WorkerThreadId thread)
 {
-    return runtimes[thread.getRawValue() % runtimes.size()];
+    PRECONDITION(!threads.empty(), "The inference runtimes were not set up");
+    return threads[thread.getRawValue() % threads.size()];
 }
 
-void ThreadLocalRuntimeWrapper::infer(const WorkerThreadId thread, int8_t* input, const uint64_t records)
+int8_t* ThreadLocalRuntimeWrapper::getStagingTensor(const WorkerThreadId thread)
 {
-    auto& runtime = getHandle(thread);
-    const auto run = [&runtime, input]
+    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
+    return reinterpret_cast<int8_t*>(stateOf(thread).staging.get());
+}
+
+uint64_t ThreadLocalRuntimeWrapper::beginBatch(const WorkerThreadId thread)
+{
+    auto& state = stateOf(thread);
+    if (const auto current = generation.load(std::memory_order_acquire); current != state.generation)
     {
-        if (input == nullptr)
-        {
-            runtime.infer();
-        }
-        else
-        {
-            /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) int8_t* from nautilus back to the runtime's std::byte*
-            runtime.infer(reinterpret_cast<std::byte*>(input));
-        }
-    };
+        const std::scoped_lock lock(activeMutex);
+        state.pinned = active;
+        state.generation = generation.load(std::memory_order_relaxed);
+    }
+    return state.pinned->setting.batchSize;
+}
+
+int8_t* ThreadLocalRuntimeWrapper::inferChunk(const WorkerThreadId thread, int8_t* input, const uint64_t records)
+{
+    PRECONDITION(input != nullptr, "the input tensor should not be null");
+    auto& state = stateOf(thread);
+    INVARIANT(state.pinned != nullptr, "Worker thread {} infers without having begun a batch", thread);
+    auto& runtime = state.pinned->runtimes[thread.getRawValue() % state.pinned->runtimes.size()];
+    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) int8_t* from nautilus back to the runtime's std::byte*
+    auto* const bytes = reinterpret_cast<std::byte*>(input);
     if (countedStatistics == nullptr)
     {
-        run();
-        return;
+        runtime.infer(bytes);
     }
-    const auto start = std::chrono::steady_clock::now();
-    run();
-    countedStatistics->recordCall(thread, records, std::chrono::steady_clock::now() - start);
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the runtime's std::byte* as the int8_t* the statistics read
-    countedStatistics->recordConfidences(thread, reinterpret_cast<const int8_t*>(runtime.getOutputData()), records);
+    else
+    {
+        const auto start = std::chrono::steady_clock::now();
+        runtime.infer(bytes);
+        countedStatistics->recordCall(thread, records, std::chrono::steady_clock::now() - start);
+        /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the runtime's std::byte* as the int8_t* the statistics read
+        countedStatistics->recordConfidences(thread, reinterpret_cast<const int8_t*>(runtime.getOutputData()), records);
+    }
+    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
+    return reinterpret_cast<int8_t*>(runtime.getOutputData());
+}
+
+uint64_t ThreadLocalRuntimeWrapper::getActiveBatchSize() const
+{
+    return variants.activeBatchSize->load(std::memory_order_relaxed);
+}
+
+OperatorId ThreadLocalRuntimeWrapper::getOperatorId() const
+{
+    return variants.operatorId;
+}
+
+std::vector<uint64_t> ThreadLocalRuntimeWrapper::getCandidateBatchSizes() const
+{
+    return candidateBatchSizes;
+}
+
+bool ThreadLocalRuntimeWrapper::hasInt8Variant() const
+{
+    return variants.int8Variant.has_value();
+}
+
+std::optional<double> ThreadLocalRuntimeWrapper::getMaxConfidenceDrop() const
+{
+    return variants.maxConfidenceDrop;
+}
+
+InferenceSetting ThreadLocalRuntimeWrapper::getActiveSetting() const
+{
+    const std::scoped_lock lock(activeMutex);
+    return active != nullptr ? active->setting : InferenceSetting{.batchSize = maxBatchSize, .int8 = false};
+}
+
+bool ThreadLocalRuntimeWrapper::isSwitching() const
+{
+    return switching.load();
+}
+
+bool ThreadLocalRuntimeWrapper::requestSetting(const InferenceSetting setting)
+{
+    if (!std::ranges::contains(candidateBatchSizes, setting.batchSize) || (setting.int8 && !hasInt8Variant()) || numberOfThreads == 0)
+    {
+        return false;
+    }
+    bool expected = false;
+    if (!switching.compare_exchange_strong(expected, true))
+    {
+        return false;
+    }
+    if (setting == getActiveSetting())
+    {
+        switching.store(false);
+        return true;
+    }
+    /// Joins the thread of the previous switch, which has finished, as `switching` was false.
+    switcher = std::jthread(
+        [this, setting]
+        {
+            try
+            {
+                const auto residentBefore = residentMemoryBytes();
+                const auto start = std::chrono::steady_clock::now();
+                auto prepared = compile(setting);
+                const auto compiled = std::chrono::steady_clock::now();
+                const auto residentCompiled = residentMemoryBytes();
+                {
+                    const std::scoped_lock lock(activeMutex);
+                    /// The old set is freed when the last worker thread that picked it up begins its next batch.
+                    active->onRelease
+                        = [log = std::weak_ptr(switchLog), from = active->setting, to = setting, runtimes = numberOfThreads, compiled]
+                    {
+                        if (const auto events = log.lock())
+                        {
+                            events->push(
+                                {.kind = InferenceSwitchEvent::Kind::Released,
+                                 .from = from,
+                                 .to = to,
+                                 .runtimes = runtimes,
+                                 .time = std::chrono::system_clock::now(),
+                                 .duration
+                                 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compiled),
+                                 .residentBytesBefore = -1,
+                                 .residentBytesAfter = residentMemoryBytes()});
+                        }
+                    };
+                    switchLog->push(
+                        {.kind = InferenceSwitchEvent::Kind::Swapped,
+                         .from = active->setting,
+                         .to = setting,
+                         .runtimes = numberOfThreads,
+                         .time = std::chrono::system_clock::now(),
+                         .duration = std::chrono::duration_cast<std::chrono::milliseconds>(compiled - start),
+                         .residentBytesBefore = residentBefore,
+                         .residentBytesAfter = residentCompiled});
+                    active = std::move(prepared);
+                }
+                generation.fetch_add(1, std::memory_order_release);
+                /// Only now gather batches of the new size, which the new runtimes infer in one call.
+                variants.activeBatchSize->store(setting.batchSize);
+                if (statistics != nullptr)
+                {
+                    statistics->setActiveSetting(setting.batchSize, setting.int8);
+                }
+                NES_INFO(
+                    "Inference operator {} switched to batch size {} and {} after {} ms",
+                    variants.operatorId,
+                    setting.batchSize,
+                    setting.int8 ? "the int8 variant" : "the declared model",
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+            }
+            catch (...)
+            {
+                tryLogCurrentException();
+            }
+            switching.store(false);
+        });
+    return true;
 }
 
 TupleBuffer* ThreadLocalRuntimeWrapper::getBatch(const WorkerThreadId thread)
@@ -118,7 +332,7 @@ void ThreadLocalRuntimeWrapper::resetBatch(const WorkerThreadId thread, Abstract
         initBatchBuffer(*batch, bufferProvider, tupleSize);
         return;
     }
-    batch = createBatchBuffer(bufferProvider, batchSize, tupleSize);
+    batch = createBatchBuffer(bufferProvider, maxBatchSize, tupleSize);
 }
 
 void ThreadLocalRuntimeWrapper::ensureEmptyBatch(
@@ -128,7 +342,7 @@ void ThreadLocalRuntimeWrapper::ensureEmptyBatch(
     if (!batch.has_value() || PagedVector::load(*batch).getTotalNumberOfRecords() > 0)
     {
         overflows[thread.getRawValue() % overflows.size()].clear();
-        batch = createBatchBuffer(bufferProvider, batchSize, tupleSize);
+        batch = createBatchBuffer(bufferProvider, maxBatchSize, tupleSize);
     }
 }
 
@@ -191,27 +405,24 @@ void setupRuntimesProxy(ThreadLocalRuntimeWrapper* runtimes, PipelineExecutionCo
     runtimes->registerStatistics(*pipelineCtx);
 }
 
-int8_t* getInputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
+int8_t* getStagingTensorProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
 {
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
-    return reinterpret_cast<int8_t*>(runtimes->getHandle(thread).getInputData());
+    return runtimes->getStagingTensor(thread);
 }
 
-int8_t* getOutputTensorProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
+uint64_t beginBatchProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
 {
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) std::byte* to int8_t* for nautilus pointer arithmetic
-    return reinterpret_cast<int8_t*>(runtimes->getHandle(thread).getOutputData());
+    return runtimes->beginBatch(thread);
 }
 
-void inferProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)
+int8_t* inferChunkProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread, int8_t* input, const uint64_t records)
 {
-    runtimes->infer(thread, nullptr, 1);
+    return runtimes->inferChunk(thread, input, records);
 }
 
-void inferWithInputProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread, int8_t* input, const uint64_t records)
+uint64_t activeBatchSizeProxy(ThreadLocalRuntimeWrapper* runtimes)
 {
-    PRECONDITION(input != nullptr, "the input tensor should not be null");
-    runtimes->infer(thread, input, records);
+    return runtimes->getActiveBatchSize();
 }
 
 TupleBuffer* getBatchProxy(ThreadLocalRuntimeWrapper* runtimes, const WorkerThreadId thread)

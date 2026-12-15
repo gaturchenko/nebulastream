@@ -26,7 +26,9 @@
 namespace NES
 {
 
-/// The state of a worker at one point in time: cumulative counters of its worker threads, and gauges.
+/// The state of a worker at one point in time: cumulative counters of its worker threads, which a window compares
+/// between two snapshots, and current values, e.g., the length of the task queue, which a window takes from its latest
+/// snapshot.
 struct WorkerSnapshot
 {
     /// Every task the worker threads executed, including the control tasks, e.g., starting a pipeline.
@@ -34,7 +36,7 @@ struct WorkerSnapshot
     /// Includes the elapsed time of the tasks in progress, so a long task counts in the windows it runs in
     uint64_t busyNanos = 0;
 
-    /// Gauges are not cumulative, -1 if no gauge provider is set.
+    /// Current values, not cumulative: -1 if no reader of the current values is set.
     int64_t threads = -1;
     int64_t queuedInternalTasks = -1;
     int64_t queuedAdmissionTasks = -1;
@@ -49,12 +51,13 @@ struct WorkerSnapshot
     [[nodiscard]] WorkerSnapshot operator-(const WorkerSnapshot& earlier) const;
 };
 
-/// Counts the busy time of the worker threads of a worker, and reads gauges of the worker, e.g., of its task queue.
+/// Counts the busy time of the worker threads of a worker, and reads current values of the worker, e.g., the length of
+/// its task queue.
 class WorkerStatistics
 {
 public:
-    /// Fills the gauges of a snapshot.
-    using GaugeProvider = std::function<void(WorkerSnapshot&)>;
+    /// Fills the current values of a snapshot.
+    using CurrentValuesReader = std::function<void(WorkerSnapshot&)>;
 
     /// Prepares the counters of `numberOfWorkerThreads` workers.
     /// The time of a task in progress is only exact if no two workers share a slot.
@@ -64,9 +67,9 @@ public:
     void startTask(WorkerThreadId worker);
     void finishTask(WorkerThreadId worker);
 
-    /// The provider is called by `snapshot`, so whoever sets it must reset it before the gauges it reads are destroyed.
-    void setGaugeProvider(GaugeProvider provider);
-    void resetGaugeProvider();
+    /// The reader is called by `snapshot`, must be reset before whatever it reads is destroyed.
+    void setCurrentValuesReader(CurrentValuesReader reader);
+    void resetCurrentValuesReader();
 
     [[nodiscard]] WorkerSnapshot snapshot() const;
 
@@ -83,8 +86,8 @@ private:
     std::unique_ptr<Slot[]> slots;
     size_t numberOfSlots = 0;
 
-    mutable std::mutex gaugeMutex;
-    GaugeProvider gaugeProvider;
+    mutable std::mutex currentValuesMutex;
+    CurrentValuesReader currentValuesReader;
 };
 
 }

@@ -209,6 +209,8 @@ pub(crate) fn get_ml_model(cx: &PlanningTransaction, name: &str) -> Result<Strin
                 // RegisteredModel reflects its settings as top-level fields; a missing one is unset.
                 "batchSize": model.settings.get("batchSize"),
                 "confidenceField": model.settings.get("confidenceField"),
+                "int8Variant": model.settings.get("int8Variant"),
+                "maxConfidenceDrop": model.settings.get("maxConfidenceDrop"),
         })
         .to_string())
     })

@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
+#include <RuntimeStatistics/InferenceOperatorControl.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
@@ -41,6 +42,8 @@ public:
         std::vector<std::shared_ptr<PipelineStatistics>> pipelines;
         /// Null if the query has no backpressure manager, e.g., in a test.
         std::shared_ptr<const BackpressureManager> backpressure;
+        /// The knobs of the inference operators, which expire with their operators.
+        std::vector<std::weak_ptr<InferenceOperatorControl>> inferenceControls;
     };
 
     /// Registers statistics that are set up, registering the same statistics twice has no effect.
@@ -48,6 +51,7 @@ public:
     void registerSink(QueryId queryId, std::shared_ptr<SinkStatistics> statistics);
     void registerPipeline(QueryId queryId, std::shared_ptr<PipelineStatistics> statistics);
     void registerBackpressure(QueryId queryId, std::shared_ptr<const BackpressureManager> backpressure);
+    void registerInferenceControl(QueryId queryId, std::weak_ptr<InferenceOperatorControl> control);
 
     /// The statistics of all queries stay valid after their query was removed.
     [[nodiscard]] std::unordered_map<QueryId, QueryStatistics> collect() const;

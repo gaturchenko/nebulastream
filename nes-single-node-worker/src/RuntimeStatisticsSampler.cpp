@@ -24,16 +24,17 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
-#include <unistd.h>
 #include <Identifiers/Identifiers.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <RuntimeStatistics/PipelineStatistics.hpp>
+#include <RuntimeStatistics/ProcessMemory.hpp>
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 #include <RuntimeStatistics/SinkStatistics.hpp>
 #include <RuntimeStatistics/StatisticsWindow.hpp>
@@ -93,21 +94,8 @@ double perSecond(const uint64_t count, const double seconds)
     return seconds > 0 ? static_cast<double>(count) / seconds : 0.0;
 }
 
-/// The resident memory of this process, -1 if it cannot be read.
-int64_t residentBytes()
-{
-    std::ifstream statm("/proc/self/statm");
-    int64_t sizePages = 0;
-    int64_t residentPages = 0;
-    if (!(statm >> sizePages >> residentPages))
-    {
-        return -1;
-    }
-    return residentPages * static_cast<int64_t>(sysconf(_SC_PAGESIZE));
-}
-
-/// A gauge for the CSV output, empty if it is unknown.
-std::string gauge(const int64_t value)
+/// A current value for the CSV output, empty if it is unknown (-1).
+std::string knownOrEmpty(const int64_t value)
 {
     return value < 0 ? std::string{} : std::to_string(value);
 }
@@ -147,6 +135,7 @@ void RuntimeStatisticsSampler::openOutput()
         return;
     }
     const auto prefix = uniqueOutputPrefix(configuration.outputPrefix);
+    outputPrefix = prefix;
     const auto open = [&prefix](std::ofstream& output, const std::string& suffix)
     {
         auto path = prefix;
@@ -175,7 +164,7 @@ void RuntimeStatisticsSampler::openOutput()
     {
         inferenceOutput << fmt::format(",conf_b{:02}", bucket * 100 / InferenceOperatorSnapshot::NumberOfConfidenceBuckets);
     }
-    inferenceOutput << ",conf_mean,conf_p10,conf_p50,conf_below_50,gather_ms_mean\n";
+    inferenceOutput << ",conf_mean,conf_p10,conf_p50,conf_below_50,gather_ms_mean,active_batch_size,active_int8,epoch\n";
 
     open(latencyOutput, "_latency.csv");
     latencyOutput << "time_ms,query,pipeline,buffers,tuples,unstamped_buffers,window_s,window_sufficient,tuples_per_s,mean_ms,p50_ms,"
@@ -287,7 +276,7 @@ void RuntimeStatisticsSampler::sample()
         }
     }
     auto workerSnapshot = registry->getWorkerStatistics().snapshot();
-    workerSnapshot.residentBytes = residentBytes();
+    workerSnapshot.residentBytes = residentMemoryBytes();
     append(worker, {.time = now, .counters = workerSnapshot}, configuration.retention);
     writeWorkerRow(wallClock);
 
@@ -388,6 +377,7 @@ void RuntimeStatisticsSampler::writeInferenceRow(
     {
         row += ",";
     }
+    row += fmt::format(",{},{},{}", counters.activeBatchSize, counters.activeInt8 ? 1 : 0, counters.epoch);
     inferenceOutput << row << '\n';
 }
 
@@ -503,21 +493,21 @@ void RuntimeStatisticsSampler::writeWorkerRow(const std::chrono::system_clock::t
     auto row = fmt::format(
         "{},{},{},{},{},{},{},{},{},{}",
         epochMillis(time),
-        gauge(counters.threads),
+        knownOrEmpty(counters.threads),
         counters.tasks,
         counters.busyNanos,
-        gauge(counters.queuedInternalTasks),
-        gauge(counters.queuedAdmissionTasks),
-        gauge(counters.availableBuffers),
-        gauge(counters.pooledBuffers),
-        gauge(counters.unpooledBuffers),
-        gauge(counters.residentBytes));
+        knownOrEmpty(counters.queuedInternalTasks),
+        knownOrEmpty(counters.queuedAdmissionTasks),
+        knownOrEmpty(counters.availableBuffers),
+        knownOrEmpty(counters.pooledBuffers),
+        knownOrEmpty(counters.unpooledBuffers),
+        knownOrEmpty(counters.residentBytes));
     if (const auto window = selectWindow(worker, configuration.window))
     {
         const auto& delta = window->delta;
         const auto seconds = window->seconds();
         row += fmt::format(",{:.3f},{},{:.3f},", seconds, window->sufficient ? 1 : 0, perSecond(delta.tasks, seconds));
-        /// Unknown without the gauges, e.g., in the last sample after the query engine was destroyed.
+        /// The thread count is unknown without the reader of the current values, e.g., in the last sample after the query engine was destroyed.
         if (const auto capacity = seconds * static_cast<double>(counters.threads); capacity > 0)
         {
             row += fmt::format("{:.4f}", static_cast<double>(delta.busyNanos) / 1e9 / capacity);
@@ -545,6 +535,28 @@ RuntimeStatisticsSampler::inferenceWindow(const QueryId queryId, const OperatorI
         return std::nullopt;
     }
     return selectWindow(series->second.history, policy);
+}
+
+std::optional<StatisticsWindow<InferenceOperatorSnapshot>> RuntimeStatisticsSampler::inferenceWindowOfCurrentSetting(
+    const QueryId queryId, const OperatorId operatorId, const WindowPolicy& policy) const
+{
+    const std::scoped_lock lock(mutex);
+    const auto query = queries.find(queryId);
+    if (query == queries.end())
+    {
+        return std::nullopt;
+    }
+    const auto series = query->second.inferenceOperators.find(operatorId);
+    if (series == query->second.inferenceOperators.end() || series->second.history.empty())
+    {
+        return std::nullopt;
+    }
+    const auto& history = series->second.history;
+    const auto epoch = history.back().counters.epoch;
+    const auto first
+        = std::ranges::find_if(history | std::views::reverse, [epoch](const auto& snapshot) { return snapshot.counters.epoch != epoch; });
+    const std::deque<TimedSnapshot<InferenceOperatorSnapshot>> current(first.base(), history.end());
+    return selectWindow(current, policy);
 }
 
 std::optional<StatisticsWindow<PipelineSnapshot>>

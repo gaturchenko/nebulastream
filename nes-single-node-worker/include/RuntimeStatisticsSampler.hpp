@@ -65,6 +65,10 @@ public:
     RuntimeStatisticsSampler(RuntimeStatisticsSampler&&) = delete;
     RuntimeStatisticsSampler& operator=(RuntimeStatisticsSampler&&) = delete;
 
+    /// The prefix of the CSV files this sampler writes, which differs from the configured one for the second and later
+    /// samplers of a process. Empty if it writes none.
+    [[nodiscard]] const std::filesystem::path& getOutputPrefix() const { return outputPrefix; }
+
     /// Starts sampling every `interval` on a thread of its own.
     void start();
 
@@ -76,6 +80,11 @@ public:
     /// The window over the history of an inference operator that `policy` selects, none if it has fewer than two samples.
     [[nodiscard]] std::optional<StatisticsWindow<InferenceOperatorSnapshot>>
     inferenceWindow(QueryId queryId, OperatorId operatorId, const WindowPolicy& policy) const;
+
+    /// Like `inferenceWindow`, but only over the snapshots of the setting the operator runs now, so a window never mixes
+    /// two settings. None until the setting has two snapshots.
+    [[nodiscard]] std::optional<StatisticsWindow<InferenceOperatorSnapshot>>
+    inferenceWindowOfCurrentSetting(QueryId queryId, OperatorId operatorId, const WindowPolicy& policy) const;
 
     /// The window over the latency history of a sink that `policy` selects.
     [[nodiscard]] std::optional<StatisticsWindow<LatencySnapshot>>
@@ -89,7 +98,7 @@ public:
     [[nodiscard]] std::optional<StatisticsWindow<SourceBackpressureSnapshot>>
     backpressureWindow(QueryId queryId, OriginId source, const WindowPolicy& policy) const;
 
-    /// The window over the history of the worker that `policy` selects. Its gauges are those of the latest sample.
+    /// The window over the history of the worker that `policy` selects. Its current values, e.g., the queue lengths, are those of the latest sample.
     [[nodiscard]] std::optional<StatisticsWindow<WorkerSnapshot>> workerWindow(const WindowPolicy& policy) const;
 
 private:
@@ -135,6 +144,7 @@ private:
 
     std::shared_ptr<RuntimeStatisticsRegistry> registry;
     RuntimeStatisticsSamplerConfiguration configuration;
+    std::filesystem::path outputPrefix;
 
     mutable std::mutex mutex;
     std::unordered_map<QueryId, QuerySeries> queries;

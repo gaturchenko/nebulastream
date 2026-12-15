@@ -49,8 +49,14 @@ class InferModelLogicalOperator : public Reorderer, public ManagedByOperator
 public:
     InferModelLogicalOperator(WeakLogicalOperator self, RegisteredModel model);
     InferModelLogicalOperator(WeakLogicalOperator self, RegisteredModel model, LogicalOperator child);
+    /// `int8Variant` is the model that `model` declares as its INFERENCE.INT8_VARIANT, resolved from the catalog when the
+    /// query is planned, so the worker can switch to it without the catalog.
+    InferModelLogicalOperator(
+        WeakLogicalOperator self, RegisteredModel model, std::optional<RegisteredModel> int8Variant, LogicalOperator child);
 
     [[nodiscard]] const RegisteredModel& getModel() const;
+
+    [[nodiscard]] const std::optional<RegisteredModel>& getInt8Variant() const;
 
     [[nodiscard]] bool operator==(const InferModelLogicalOperator& rhs) const;
 
@@ -79,6 +85,7 @@ private:
 
     static constexpr std::string_view NAME = "InferModel";
     RegisteredModel model;
+    std::optional<RegisteredModel> int8Variant;
 
     std::optional<LogicalOperator> child;
     TraitSet traitSet;
@@ -110,6 +117,7 @@ struct ReflectedInferModelLogicalOperator
 {
     OperatorId operatorId{OperatorId::INVALID};
     Reflected model;
+    std::optional<Reflected> int8Variant;
 };
 }
 

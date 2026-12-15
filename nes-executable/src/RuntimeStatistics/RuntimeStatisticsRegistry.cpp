@@ -70,6 +70,12 @@ void RuntimeStatisticsRegistry::registerBackpressure(const QueryId queryId, std:
     queries[queryId].backpressure = std::move(backpressure);
 }
 
+void RuntimeStatisticsRegistry::registerInferenceControl(const QueryId queryId, std::weak_ptr<InferenceOperatorControl> control)
+{
+    const std::scoped_lock lock(mutex);
+    queries[queryId].inferenceControls.push_back(std::move(control));
+}
+
 std::unordered_map<QueryId, RuntimeStatisticsRegistry::QueryStatistics> RuntimeStatisticsRegistry::collect() const
 {
     const std::scoped_lock lock(mutex);

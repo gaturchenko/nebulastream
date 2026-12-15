@@ -73,16 +73,16 @@ void WorkerStatistics::finishTask(const WorkerThreadId worker)
     slot.tasks.fetch_add(1, std::memory_order_relaxed);
 }
 
-void WorkerStatistics::setGaugeProvider(GaugeProvider provider)
+void WorkerStatistics::setCurrentValuesReader(CurrentValuesReader reader)
 {
-    const std::scoped_lock lock(gaugeMutex);
-    gaugeProvider = std::move(provider);
+    const std::scoped_lock lock(currentValuesMutex);
+    currentValuesReader = std::move(reader);
 }
 
-void WorkerStatistics::resetGaugeProvider()
+void WorkerStatistics::resetCurrentValuesReader()
 {
-    const std::scoped_lock lock(gaugeMutex);
-    gaugeProvider = nullptr;
+    const std::scoped_lock lock(currentValuesMutex);
+    currentValuesReader = nullptr;
 }
 
 WorkerSnapshot WorkerStatistics::snapshot() const
@@ -100,10 +100,10 @@ WorkerSnapshot WorkerStatistics::snapshot() const
             result.busyNanos += static_cast<uint64_t>(now - start);
         }
     }
-    const std::scoped_lock lock(gaugeMutex);
-    if (gaugeProvider)
+    const std::scoped_lock lock(currentValuesMutex);
+    if (currentValuesReader)
     {
-        gaugeProvider(result);
+        currentValuesReader(result);
     }
     return result;
 }

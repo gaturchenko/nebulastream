@@ -80,7 +80,10 @@ TEST(RegisteredModelTest, KeepsDeclaredBatchSize)
 {
     EXPECT_EQ(
         RegisteredModel::create(
-            "batched", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 8, .confidenceField = std::nullopt})
+            "batched",
+            dynamicBatchPath(),
+            varsizedSchema(),
+            ModelSettings{.batchSize = 8, .confidenceField = std::nullopt, .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt})
             .getSettings()
             .batchSize,
         8);
@@ -91,24 +94,38 @@ TEST(RegisteredModelTest, RejectsBatchSizeForModelWithFixedBatch)
 {
     EXPECT_ANY_THROW(
         RegisteredModel::create(
-            "fixed", fixedBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 8, .confidenceField = std::nullopt}));
+            "fixed",
+            fixedBatchPath(),
+            varsizedSchema(),
+            ModelSettings{
+                .batchSize = 8, .confidenceField = std::nullopt, .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
     /// Batch size 1 only disables batching, which every model supports.
     EXPECT_NO_THROW(
         RegisteredModel::create(
-            "fixed", fixedBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 1, .confidenceField = std::nullopt}));
+            "fixed",
+            fixedBatchPath(),
+            varsizedSchema(),
+            ModelSettings{
+                .batchSize = 1, .confidenceField = std::nullopt, .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
 }
 
 TEST(RegisteredModelTest, RejectsBatchSizeZero)
 {
     EXPECT_ANY_THROW(
         RegisteredModel::create(
-            "zero", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = 0, .confidenceField = std::nullopt}));
+            "zero",
+            dynamicBatchPath(),
+            varsizedSchema(),
+            ModelSettings{
+                .batchSize = 0, .confidenceField = std::nullopt, .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
 }
 
 TEST(RegisteredModelTest, ReflectionKeepsSettings)
 {
     const ReflectionContext context{};
-    for (const auto& settings : {ModelSettings{.batchSize = 8, .confidenceField = std::nullopt}, ModelSettings{}})
+    for (const auto& settings :
+         {ModelSettings{.batchSize = 8, .confidenceField = std::nullopt, .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt},
+          ModelSettings{}})
     {
         const auto model = RegisteredModel::create("batched", dynamicBatchPath(), varsizedSchema(), settings);
         const auto roundTripped = context.unreflect<RegisteredModel>(context.reflect(model));
@@ -116,26 +133,64 @@ TEST(RegisteredModelTest, ReflectionKeepsSettings)
         EXPECT_EQ(roundTripped, model);
     }
     const auto withConfidence = RegisteredModel::create(
-        "confident", fixedBatchPath(), scalarOutputSchema(), ModelSettings{.batchSize = std::nullopt, .confidenceField = "o5"});
+        "confident",
+        fixedBatchPath(),
+        scalarOutputSchema(),
+        ModelSettings{.batchSize = std::nullopt, .confidenceField = "o5", .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt});
     EXPECT_EQ(context.unreflect<RegisteredModel>(context.reflect(withConfidence)), withConfidence);
 }
 
 TEST(RegisteredModelTest, ConfidenceFieldMustBeAFloatOutput)
 {
     const auto model = RegisteredModel::create(
-        "confident", fixedBatchPath(), scalarOutputSchema(), ModelSettings{.batchSize = std::nullopt, .confidenceField = "o5"});
+        "confident",
+        fixedBatchPath(),
+        scalarOutputSchema(),
+        ModelSettings{.batchSize = std::nullopt, .confidenceField = "o5", .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt});
     /// Kept in the canonical form of the field's name.
     EXPECT_EQ(model.getSettings().confidenceField, fmt::format("{}", Identifier::parse("o5")));
 
     EXPECT_ANY_THROW(
         RegisteredModel::create(
-            "unknown", fixedBatchPath(), scalarOutputSchema(), ModelSettings{.batchSize = std::nullopt, .confidenceField = "o100"}));
+            "unknown",
+            fixedBatchPath(),
+            scalarOutputSchema(),
+            ModelSettings{
+                .batchSize = std::nullopt, .confidenceField = "o100", .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
     EXPECT_ANY_THROW(
         RegisteredModel::create(
-            "input", fixedBatchPath(), scalarOutputSchema(), ModelSettings{.batchSize = std::nullopt, .confidenceField = "blob_in"}));
+            "input",
+            fixedBatchPath(),
+            scalarOutputSchema(),
+            ModelSettings{
+                .batchSize = std::nullopt, .confidenceField = "blob_in", .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
     EXPECT_ANY_THROW(
         RegisteredModel::create(
-            "varsized", dynamicBatchPath(), varsizedSchema(), ModelSettings{.batchSize = std::nullopt, .confidenceField = "blob_out"}));
+            "varsized",
+            dynamicBatchPath(),
+            varsizedSchema(),
+            ModelSettings{
+                .batchSize = std::nullopt, .confidenceField = "blob_out", .int8Variant = std::nullopt, .maxConfidenceDrop = std::nullopt}));
+}
+
+TEST(RegisteredModelTest, Int8VariantNeedsAConfidenceField)
+{
+    const auto settings = [](std::optional<std::string> confidence, std::optional<std::string> variant, std::optional<double> drop)
+    {
+        return ModelSettings{
+            .batchSize = std::nullopt,
+            .confidenceField = std::move(confidence),
+            .int8Variant = std::move(variant),
+            .maxConfidenceDrop = drop};
+    };
+    const auto model = RegisteredModel::create("confident", fixedBatchPath(), scalarOutputSchema(), settings("o5", "smaller", 0.1));
+    EXPECT_EQ(model.getSettings().int8Variant, fmt::format("{}", Identifier::parse("smaller")));
+    EXPECT_EQ(model.getSettings().maxConfidenceDrop, 0.1);
+
+    EXPECT_ANY_THROW(
+        RegisteredModel::create("blind", fixedBatchPath(), scalarOutputSchema(), settings(std::nullopt, "smaller", std::nullopt)));
+    EXPECT_ANY_THROW(RegisteredModel::create("self", fixedBatchPath(), scalarOutputSchema(), settings("o5", "self", std::nullopt)));
+    EXPECT_ANY_THROW(RegisteredModel::create("drop", fixedBatchPath(), scalarOutputSchema(), settings("o5", "smaller", 1.5)));
 }
 
 /// NOLINTEND(readability-magic-numbers)

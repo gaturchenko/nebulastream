@@ -42,12 +42,14 @@
 namespace NES
 {
 
-BatchInferenceOperatorHandler::Batch::Batch(TupleBuffer buffer, const uint64_t tensorOffset, const Timestamp lowerBound)
+BatchInferenceOperatorHandler::Batch::Batch(
+    TupleBuffer buffer, const uint64_t tensorOffset, const Timestamp lowerBound, const uint64_t capacity)
     : buffer(std::move(buffer))
     , firstRecord(PagedVector::load(this->buffer).getRecordAddress(this->buffer, 0))
     /// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-pointer-arithmetic) TupleBuffer hands out byte spans
     , firstTensorSlot(reinterpret_cast<int8_t*>(this->buffer.getAvailableMemoryArea<>().data()) + tensorOffset)
     , lowerBound(lowerBound)
+    , capacity(capacity)
 {
 }
 
@@ -58,9 +60,9 @@ uint64_t BatchInferenceOperatorHandler::tensorOffset(const uint64_t batchSize, c
     return (recordsEnd + cacheLine - 1) / cacheLine * cacheLine;
 }
 
-uint64_t BatchInferenceOperatorHandler::Batch::reservedSlots(const uint64_t batchSize) const
+uint64_t BatchInferenceOperatorHandler::Batch::reservedSlots() const
 {
-    return std::min(claims.load(std::memory_order_acquire), batchSize);
+    return std::min(claims.load(std::memory_order_acquire), capacity);
 }
 
 BatchInferenceOperatorHandler::BatchInferenceOperatorHandler(
@@ -69,15 +71,17 @@ BatchInferenceOperatorHandler::BatchInferenceOperatorHandler(
     const uint64_t batchSize,
     const uint64_t tupleSize,
     const uint64_t inputTupleSize,
-    std::shared_ptr<InferenceOperatorStatistics> statistics)
+    std::shared_ptr<InferenceOperatorStatistics> statistics,
+    std::shared_ptr<const std::atomic<uint64_t>> activeBatchSize)
     : outputOriginId(outputOriginId)
     , batchSize(batchSize)
     , tupleSize(tupleSize)
     , inputTupleSize(inputTupleSize)
     , statistics(std::move(statistics))
+    , activeBatchSize(std::move(activeBatchSize))
     , watermarkProcessor(std::make_unique<MultiOriginWatermarkProcessor>(inputOriginIds))
 {
-    PRECONDITION(batchSize > 1, "Cross-buffer batching needs a batch size above 1, got {}", batchSize);
+    PRECONDITION(batchSize > 0, "Cross-buffer batching needs a batch size above 0, got {}", batchSize);
     PRECONDITION(!inputOriginIds.empty(), "Cross-buffer batching needs at least one input origin");
 }
 
@@ -114,8 +118,8 @@ BatchInferenceOperatorHandler::stateOf(const WorkerThreadId worker, const bool r
 int8_t* BatchInferenceOperatorHandler::reserveRecord(const WorkerThreadId worker, AbstractBufferProvider& bufferProvider)
 {
     auto& state = stateOf(worker, false);
-    const auto slot = state.batch != nullptr ? state.batch->claims.fetch_add(1, std::memory_order_relaxed) : batchSize;
-    if (slot < batchSize)
+    const auto slot = state.batch != nullptr ? state.batch->claims.fetch_add(1, std::memory_order_relaxed) : 0;
+    if (state.batch != nullptr && slot < state.batch->capacity)
     {
         state.slot = slot;
         state.reserved = true;
@@ -125,7 +129,7 @@ int8_t* BatchInferenceOperatorHandler::reserveRecord(const WorkerThreadId worker
         const std::scoped_lock lock(mutex);
         claimUnderLock(state, bufferProvider);
     }
-    /// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) slot < batchSize records fit the main buffer
+    /// NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) slot < capacity <= batchSize records fit the main buffer
     return state.batch->firstRecord + (state.slot * tupleSize);
 }
 
@@ -137,7 +141,7 @@ void BatchInferenceOperatorHandler::claimUnderLock(WorkerState& state, AbstractB
         {
             /// Other workers may still claim slots of the current batch without the lock.
             const auto slot = current->claims.fetch_add(1, std::memory_order_relaxed);
-            if (slot < batchSize)
+            if (slot < current->capacity)
             {
                 state.batch = current;
                 state.slot = slot;
@@ -159,7 +163,10 @@ void BatchInferenceOperatorHandler::claimUnderLock(WorkerState& state, AbstractB
             throw CannotAllocateBuffer("No unpooled buffer available for an inference batch of {} records", batchSize);
         }
         detail::initBatchBuffer(buffer.value(), bufferProvider, tupleSize);
-        current = std::make_shared<Batch>(std::move(buffer.value()), offset, watermarkProcessor->getCurrentWatermark());
+        /// The buffer is sized for the largest batch, so the capacity may change from one batch to the next.
+        const auto capacity
+            = activeBatchSize != nullptr ? std::clamp<uint64_t>(activeBatchSize->load(std::memory_order_relaxed), 1, batchSize) : batchSize;
+        current = std::make_shared<Batch>(std::move(buffer.value()), offset, watermarkProcessor->getCurrentWatermark(), capacity);
         openBatches.push_back(current);
     }
 }
@@ -214,7 +221,7 @@ void BatchInferenceOperatorHandler::commitRecord(
     {
     }
     /// Releases the worker's writes to the slot. The commit that completes the batch acquires all of them.
-    if (state.batch->committed.fetch_add(1, std::memory_order_acq_rel) + 1 != batchSize)
+    if (state.batch->committed.fetch_add(1, std::memory_order_acq_rel) + 1 != state.batch->capacity)
     {
         return;
     }
@@ -253,11 +260,11 @@ void BatchInferenceOperatorHandler::flush(PipelineExecutionContext& pipelineCtx)
         const auto batches = openBatches;
         for (const auto& batch : batches)
         {
-            const auto reserved = batch->reservedSlots(batchSize);
+            const auto reserved = batch->reservedSlots();
             const auto committed = batch->committed.load(std::memory_order_acquire);
             INVARIANT(committed == reserved, "Flushing an inference batch with {} of {} reserved records written", committed, reserved);
             /// Seal the batch, so a worker that still refers to it cannot claim a slot of an emitted batch.
-            batch->claims.fetch_add(batchSize, std::memory_order_relaxed);
+            batch->claims.fetch_add(batch->capacity, std::memory_order_relaxed);
             if (committed > 0)
             {
                 emissions.push_back(prepareEmission(batch));
@@ -300,6 +307,7 @@ BatchInferenceOperatorHandler::Emission BatchInferenceOperatorHandler::prepareEm
             emission.creationTimestamp = Timestamp(oldest);
         }
         emission.gatherTime = std::chrono::steady_clock::now() - batch->started;
+        emission.full = emission.numberOfRecords == batch->capacity;
         emission.batch = std::move(batch->buffer);
     }
     const auto watermark = std::max(outputWatermark(), lastEmittedWatermark);
@@ -333,7 +341,7 @@ void BatchInferenceOperatorHandler::emit(Emission emission, PipelineExecutionCon
 
     if (statistics != nullptr && emission.gatherTime.has_value() && pipelineCtx.getRuntimeStatistics() != nullptr)
     {
-        statistics->recordGatheredBatch(pipelineCtx.getWorkerThreadId(), emission.numberOfRecords, *emission.gatherTime);
+        statistics->recordGatheredBatch(pipelineCtx.getWorkerThreadId(), emission.full, *emission.gatherTime);
     }
 
     NES_TRACE(

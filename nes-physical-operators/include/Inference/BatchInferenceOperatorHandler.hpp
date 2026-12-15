@@ -58,6 +58,8 @@ class BatchInferenceOperatorHandler final : public OperatorHandler
 {
 public:
     /// `tupleSize` is the size of a batch record, `inputTupleSize` the size of a record's slot in the input tensor.
+    /// `batchSize` is the largest batch, which sizes the batch buffers. A new batch gathers `activeBatchSize` records, at
+    /// most `batchSize`, which an adaptive optimizer may change while the query runs; without it every batch is full size.
     /// If the worker collects runtime statistics, the handler counts how long its batches take to gather in `statistics`.
     BatchInferenceOperatorHandler(
         std::vector<OriginId> inputOriginIds,
@@ -65,7 +67,8 @@ public:
         uint64_t batchSize,
         uint64_t tupleSize,
         uint64_t inputTupleSize,
-        std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr);
+        std::shared_ptr<InferenceOperatorStatistics> statistics = nullptr,
+        std::shared_ptr<const std::atomic<uint64_t>> activeBatchSize = nullptr);
 
     /// The offset of the input tensor in a batch buffer of `batchSize` records of `tupleSize` bytes.
     [[nodiscard]] static uint64_t tensorOffset(uint64_t batchSize, uint64_t tupleSize);
@@ -111,9 +114,9 @@ public:
 private:
     struct Batch
     {
-        Batch(TupleBuffer buffer, uint64_t tensorOffset, Timestamp lowerBound);
+        Batch(TupleBuffer buffer, uint64_t tensorOffset, Timestamp lowerBound, uint64_t capacity);
 
-        [[nodiscard]] uint64_t reservedSlots(uint64_t batchSize) const;
+        [[nodiscard]] uint64_t reservedSlots() const;
 
         /// Moved out when the batch is emitted. Only the workers that claimed a slot touch it before.
         TupleBuffer buffer;
@@ -124,6 +127,8 @@ private:
         int8_t* firstTensorSlot;
         /// The input watermark when the batch was started, a lower bound of its records' timestamps. Constant.
         Timestamp lowerBound;
+        /// The number of records the batch gathers, at most the handler's batch size. Constant.
+        uint64_t capacity;
         /// When the first record claimed a slot of the batch, which starts it. Constant.
         std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
         /// Slots claimed by fetch_add.
@@ -147,6 +152,8 @@ private:
         std::optional<Timestamp> creationTimestamp;
         /// How long the batch took to gather, none for a watermark-only buffer.
         std::optional<std::chrono::nanoseconds> gatherTime;
+        /// Whether the batch gathered its capacity.
+        bool full = false;
         SequenceNumber sequenceNumber{SequenceNumber::INITIAL};
         Timestamp watermark{Timestamp::INITIAL_VALUE};
     };
@@ -179,6 +186,7 @@ private:
     uint64_t tupleSize;
     uint64_t inputTupleSize;
     std::shared_ptr<InferenceOperatorStatistics> statistics;
+    std::shared_ptr<const std::atomic<uint64_t>> activeBatchSize;
     std::unique_ptr<MultiOriginWatermarkProcessor> watermarkProcessor;
 
     /// Sized by `setup`, before the workers run, and not resized afterwards, so every worker may access its own state

@@ -54,12 +54,12 @@ int8_t* overflowCopyProxy(TupleBuffer* batch, const uint64_t handle)
 }
 
 CrossBufferBatchInferModelPhysicalOperator::CrossBufferBatchInferModelPhysicalOperator(
-    CompiledModel model,
+    InferenceVariants variants,
     ModelTensorAccess tensors,
     const Schema<QualifiedUnboundField, Ordered>& inputSchema,
     const size_t batchSize,
     std::shared_ptr<InferenceOperatorStatistics> statistics)
-    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), batchSize, std::move(statistics)))
+    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(variants), batchSize, std::move(statistics)))
     , tensors(std::move(tensors))
     , batchLayout(this->tensors.makeBatchLayout(inputSchema))
     , batchSize(batchSize)
@@ -98,7 +98,6 @@ void CrossBufferBatchInferModelPhysicalOperator::open(ExecutionContext& executio
             batchBuffer.data() + nautilus::val<uint64_t>(tensorOffset),
             [&batchBuffer](const nautilus::val<uint64_t>& handle)
             { return nautilus::invoke(overflowCopyProxy, batchBuffer.asArg(), handle); },
-            batchSize,
             [&](Record& output) { executeChild(executionCtx, output); });
     }
 }

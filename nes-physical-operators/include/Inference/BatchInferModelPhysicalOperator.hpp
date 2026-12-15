@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <DataTypes/UnboundField.hpp>
+#include <Inference/InferenceVariants.hpp>
 #include <Inference/ModelTensorAccess.hpp>
 #include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <Interface/Record.hpp>
@@ -34,10 +35,11 @@ namespace NES
 
 namespace detail
 {
-struct ThreadLocalRuntimeWrapper;
+class ThreadLocalRuntimeWrapper;
 }
 
-/// Runs model inference over batches of `batchSize` records gathered from one input buffer (intra-buffer batching).
+/// Runs model inference over batches of records gathered from one input buffer (intra-buffer batching). A batch holds at
+/// most `batchSize` records, or fewer if an adaptive optimizer runs the operator with a smaller batch size.
 /// Each worker thread gathers its records in a thread-local batch. A full batch is inferred right away, while the records
 /// left when the buffer closes form a smaller, zero-padded batch. The records leave the operator in input order and
 /// within the task of their input buffer, so sequence numbers and watermarks of the input stay valid.
@@ -48,7 +50,7 @@ public:
     /// input, which is written straight into the input tensor (see ModelTensorAccess::makeBatchLayout).
     /// Counts the model calls in `statistics`, if given and the worker collects runtime statistics.
     BatchInferModelPhysicalOperator(
-        CompiledModel model,
+        InferenceVariants variants,
         ModelTensorAccess tensors,
         const Schema<QualifiedUnboundField, Ordered>& inputSchema,
         size_t batchSize,
@@ -72,7 +74,6 @@ private:
     std::shared_ptr<detail::ThreadLocalRuntimeWrapper> runtimes;
     ModelTensorAccess tensors;
     std::shared_ptr<PagedVectorTupleLayout> batchLayout;
-    size_t batchSize;
     std::optional<PhysicalOperator> child;
 };
 

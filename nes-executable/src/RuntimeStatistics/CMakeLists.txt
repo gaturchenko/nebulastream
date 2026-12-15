@@ -11,8 +11,10 @@
 # limitations under the License.
 
 add_source_files(nes-executable
+        AdaptivePolicy.cpp
         InferenceOperatorStatistics.cpp
         PipelineStatistics.cpp
+        ProcessMemory.cpp
         RuntimeStatisticsRegistry.cpp
         SinkStatistics.cpp
         WorkerStatistics.cpp

@@ -42,6 +42,23 @@ struct RuntimeStatisticsOptions
     std::filesystem::path outputPrefix;
 };
 
+/// How the worker's adaptive controller switches the batch size and model of its inference operators (see
+/// AdaptiveController and AdaptivePolicy).
+struct AdaptiveControllerOptions
+{
+    std::chrono::milliseconds interval{500};
+    double overloadUtilization = 0.9;
+    double underloadUtilization = 0.6;
+    uint64_t overloadEvaluations = 2;
+    uint64_t underloadEvaluations = 20;
+    std::chrono::milliseconds cooldown{5000};
+    double defaultMaxConfidenceDrop = 0.05;
+    /// For testing: if positive, ignore the statistics and cycle every operator through all of its batch sizes, and also
+    /// its int8 variant if `cycleInt8`, switching every `cycle`.
+    std::chrono::milliseconds cycle{0};
+    bool cycleInt8 = false;
+};
+
 struct SingleNodeWorkerConfiguration
 {
     /// Root schema of the worker CLI: top-level fields are unprefixed, the worker sub-schema
@@ -78,6 +95,9 @@ struct SingleNodeWorkerConfiguration
 
     /// Set if the worker collects runtime statistics of its queries.
     std::optional<RuntimeStatisticsOptions> runtimeStatistics;
+
+    /// Set if the worker adapts its inference operators at runtime. Implies runtime statistics.
+    std::optional<AdaptiveControllerOptions> adaptiveController;
 
     static SingleNodeWorkerConfiguration fromConfig(const InstantiatedConfig& config);
 };

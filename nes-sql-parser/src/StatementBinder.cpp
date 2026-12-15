@@ -273,12 +273,15 @@ public:
             .outputs = std::move(outputSchemaExp).value(),
             .ifNotExists = modelDefAST->ifNotExists() != nullptr,
             .batchSize = std::nullopt,
-            .confidenceField = std::nullopt};
+            .confidenceField = std::nullopt,
+            .int8Variant = std::nullopt,
+            .maxConfidenceDrop = std::nullopt};
         bindModelOptions(modelDefAST, statement);
         return statement;
     }
 
-    /// Reads the model options of CREATE MODEL ... SET (...): INFERENCE.BATCH_SIZE and INFERENCE.CONFIDENCE.
+    /// Reads the model options of CREATE MODEL ... SET (...): INFERENCE.BATCH_SIZE, INFERENCE.CONFIDENCE,
+    /// INFERENCE.INT8_VARIANT and INFERENCE.MAX_CONFIDENCE_DROP.
     static void bindModelOptions(AntlrSQLParser::CreateModelDefinitionContext* modelDefAST, CreateModelStatement& statement)
     {
         if (modelDefAST->optionsClause() == nullptr)
@@ -288,14 +291,19 @@ public:
         static const auto InferenceIdentifier = Identifier::parse("INFERENCE");
         static const auto BatchSizeIdentifier = Identifier::parse("BATCH_SIZE");
         static const auto ConfidenceIdentifier = Identifier::parse("CONFIDENCE");
+        static const auto Int8VariantIdentifier = Identifier::parse("INT8_VARIANT");
+        static const auto MaxConfidenceDropIdentifier = Identifier::parse("MAX_CONFIDENCE_DROP");
         for (const auto& [optionNamespace, options] : bindConfigOptions(modelDefAST->optionsClause()->options->namedConfigExpression()))
         {
             for (const auto& [key, value] : options)
             {
-                if (optionNamespace != InferenceIdentifier or (key != BatchSizeIdentifier and key != ConfidenceIdentifier))
+                if (optionNamespace != InferenceIdentifier
+                    or (key != BatchSizeIdentifier and key != ConfidenceIdentifier and key != Int8VariantIdentifier
+                        and key != MaxConfidenceDropIdentifier))
                 {
                     throw InvalidConfigParameter(
-                        "Unknown model option {}.{}, the supported options are INFERENCE.BATCH_SIZE and INFERENCE.CONFIDENCE",
+                        "Unknown model option {}.{}, the supported options are INFERENCE.BATCH_SIZE, INFERENCE.CONFIDENCE, "
+                        "INFERENCE.INT8_VARIANT and INFERENCE.MAX_CONFIDENCE_DROP",
                         optionNamespace,
                         key);
                 }
@@ -308,6 +316,39 @@ public:
                         throw InvalidConfigParameter("Model option INFERENCE.CONFIDENCE must name an output field as a string");
                     }
                     statement.confidenceField = *field;
+                    continue;
+                }
+                if (key == Int8VariantIdentifier)
+                {
+                    const auto* variant = literal == nullptr ? nullptr : std::get_if<std::string>(literal);
+                    if (variant == nullptr or variant->empty())
+                    {
+                        throw InvalidConfigParameter("Model option INFERENCE.INT8_VARIANT must name a model as a string");
+                    }
+                    statement.int8Variant = *variant;
+                    continue;
+                }
+                if (key == MaxConfidenceDropIdentifier)
+                {
+                    const auto drop = literal == nullptr ? std::optional<double>{}
+                                                         : std::visit(
+                                                               []<typename T>(const T& raw) -> std::optional<double>
+                                                               {
+                                                                   if constexpr (std::is_arithmetic_v<T> and not std::is_same_v<T, bool>)
+                                                                   {
+                                                                       return static_cast<double>(raw);
+                                                                   }
+                                                                   else
+                                                                   {
+                                                                       return std::nullopt;
+                                                                   }
+                                                               },
+                                                               *literal);
+                    if (not drop.has_value() or not(*drop >= 0.0 and *drop <= 1.0))
+                    {
+                        throw InvalidConfigParameter("Model option INFERENCE.MAX_CONFIDENCE_DROP must be a number in [0, 1]");
+                    }
+                    statement.maxConfidenceDrop = *drop;
                     continue;
                 }
                 const auto parsed = literal == nullptr

@@ -42,15 +42,14 @@ namespace NES
 {
 
 BatchInferModelPhysicalOperator::BatchInferModelPhysicalOperator(
-    CompiledModel model,
+    InferenceVariants variants,
     ModelTensorAccess tensors,
     const Schema<QualifiedUnboundField, Ordered>& inputSchema,
     const size_t batchSize,
     std::shared_ptr<InferenceOperatorStatistics> statistics)
-    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(model), batchSize, std::move(statistics)))
+    : runtimes(std::make_shared<detail::ThreadLocalRuntimeWrapper>(std::move(variants), batchSize, std::move(statistics)))
     , tensors(std::move(tensors))
     , batchLayout(this->tensors.makeBatchLayout(inputSchema))
-    , batchSize(batchSize)
 {
 }
 
@@ -87,7 +86,7 @@ void BatchInferModelPhysicalOperator::execute(ExecutionContext& ctx, Record& rec
     const auto runtimesRef = nautilus::val<detail::ThreadLocalRuntimeWrapper*>(runtimes.get());
     const auto worker = ctx.workerThreadId;
     const auto bufferProvider = ctx.pipelineMemoryProvider.bufferProvider;
-    const auto inputTensor = nautilus::invoke(detail::getInputTensorProxy, runtimesRef, worker);
+    const auto inputTensor = nautilus::invoke(detail::getStagingTensorProxy, runtimesRef, worker);
     const auto slot = batch.getNumberOfRecords();
     tensors.writeInput(record, inputTensor + (slot * nautilus::val<uint64_t>(tensors.getInputTupleSize())));
     tensors.writeBatchExtras(
@@ -95,7 +94,8 @@ void BatchInferModelPhysicalOperator::execute(ExecutionContext& ctx, Record& rec
         [runtimesRef, worker, bufferProvider](const nautilus::val<int8_t*>& content, const nautilus::val<uint64_t>& size)
         { return nautilus::invoke(detail::storeOverflowProxy, runtimesRef, worker, bufferProvider, content, size); });
     batch.pushBack(record, ctx.pipelineMemoryProvider.bufferProvider);
-    if (batch.getNumberOfRecords() == nautilus::val<uint64_t>(batchSize))
+    /// The batch size may shrink while a batch is gathered, so a batch that reached it is flushed at once.
+    if (batch.getNumberOfRecords() >= nautilus::invoke(detail::activeBatchSizeProxy, runtimesRef))
     {
         flushBatch(ctx);
     }
@@ -105,7 +105,7 @@ void BatchInferModelPhysicalOperator::flushBatch(ExecutionContext& ctx) const
 {
     const auto runtimesRef = nautilus::val<detail::ThreadLocalRuntimeWrapper*>(runtimes.get());
     const auto worker = ctx.workerThreadId;
-    const auto inputTensor = nautilus::invoke(detail::getInputTensorProxy, runtimesRef, worker);
+    const auto inputTensor = nautilus::invoke(detail::getStagingTensorProxy, runtimesRef, worker);
     detail::inferBatch(
         ctx,
         runtimesRef,
@@ -114,7 +114,6 @@ void BatchInferModelPhysicalOperator::flushBatch(ExecutionContext& ctx) const
         inputTensor,
         [runtimesRef, worker](const nautilus::val<uint64_t>& handle)
         { return nautilus::invoke(detail::loadOverflowProxy, runtimesRef, worker, handle); },
-        batchSize,
         [&](Record& output) { executeChild(ctx, output); });
     nautilus::invoke(
         detail::resetBatchProxy,

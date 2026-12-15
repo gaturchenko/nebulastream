@@ -29,13 +29,14 @@
 namespace NES::detail
 {
 
-/// Runs one model inference over the records of `batch`, which holds at most `batchSize` records, and hands every
-/// record, extended by its model input and output, to `emit` in the order of the batch.
+/// Runs the model over the records of `batch` and hands every record, extended by its model input and output, to `emit`
+/// in the order of the batch.
 ///
-/// The model inputs are not in `batch`: the batching operator wrote them straight into their slots of `inputTensor`
-/// (see ModelTensorAccess::makeBatchLayout), the n-th record of the batch into slot n. A partial batch is zero-padded,
-/// so the unused slots of the input tensor do not carry inputs of an earlier batch. `loadOverflow` resolves the full
-/// copies of VARSIZED inputs longer than a slot.
+/// The model inputs are not in `batch`: the batching operator wrote them straight into their slots of `inputTensor`,
+/// the n-th record of the batch into slot n. The tensor has a slot for each record of the largest batch.
+/// The batch is inferred in chunks of the batch size of the runtimes the worker picks up, which divides the largest batch,
+/// so a batch gathered under another batch size is still inferred correctly. The last chunk is zero-padded, so the unused slots
+/// do not carry inputs of an earlier batch. `loadOverflow` resolves the full copies of VARSIZED inputs longer than a slot.
 template <typename Emit>
 void inferBatch(
     ExecutionContext& ctx,
@@ -44,28 +45,37 @@ void inferBatch(
     const PagedVectorRef& batch,
     const nautilus::val<int8_t*>& inputTensor,
     const LoadOverflowFunction& loadOverflow,
-    const uint64_t batchSize,
     Emit&& emit)
 {
     const auto inputTupleSize = nautilus::val<uint64_t>(tensors.getInputTupleSize());
     const auto outputTupleSize = nautilus::val<uint64_t>(tensors.getOutputTupleSize());
     const auto numberOfRecords = batch.getNumberOfRecords();
+    const auto chunkSize = nautilus::invoke(beginBatchProxy, runtimes, ctx.workerThreadId);
 
-    const auto capacity = nautilus::val<uint64_t>(batchSize);
-    if (numberOfRecords < capacity)
-    {
-        nautilus::memset(inputTensor + (numberOfRecords * inputTupleSize), 0, (capacity - numberOfRecords) * inputTupleSize);
-    }
-
-    nautilus::invoke(inferWithInputProxy, runtimes, ctx.workerThreadId, inputTensor, numberOfRecords);
-
-    const auto outputTensor = nautilus::invoke(getOutputTensorProxy, runtimes, ctx.workerThreadId);
     nautilus::val<uint64_t> slot = 0;
+    nautilus::val<uint64_t> chunkStart = 0;
+    nautilus::val<uint64_t> chunkEnd = 0;
+    nautilus::val<int8_t*> outputTensor = inputTensor;
     for (auto it = batch.begin(); it != batch.end(); ++it)
     {
+        if (slot == chunkEnd)
+        {
+            chunkStart = slot;
+            nautilus::val<uint64_t> records = numberOfRecords - slot;
+            if (records > chunkSize)
+            {
+                records = chunkSize;
+            }
+            if (records < chunkSize)
+            {
+                nautilus::memset(inputTensor + ((slot + records) * inputTupleSize), 0, (chunkSize - records) * inputTupleSize);
+            }
+            outputTensor = nautilus::invoke(inferChunkProxy, runtimes, ctx.workerThreadId, inputTensor + (slot * inputTupleSize), records);
+            chunkEnd = slot + records;
+        }
         auto record = *it;
         tensors.readInput(record, inputTensor + (slot * inputTupleSize), loadOverflow);
-        tensors.readOutput(ctx, record, outputTensor + (slot * outputTupleSize));
+        tensors.readOutput(ctx, record, outputTensor + ((slot - chunkStart) * outputTupleSize));
         std::forward<Emit>(emit)(record);
         slot = slot + 1;
     }

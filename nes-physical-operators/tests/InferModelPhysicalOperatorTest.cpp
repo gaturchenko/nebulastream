@@ -16,6 +16,7 @@
 #include <Inference/BatchInferenceOperatorHandler.hpp>
 #include <Inference/CrossBufferBatchInferModelPhysicalOperator.hpp>
 #include <Inference/CrossBufferBatchingPhysicalOperator.hpp>
+#include <Inference/InferenceVariants.hpp>
 #include <Inference/ModelTensorAccess.hpp>
 #include <EmitOperatorHandler.hpp>
 #include <EmitPhysicalOperator.hpp>
@@ -281,6 +282,17 @@ public:
         return {std::move(inputSchema), std::move(outputSchema)};
     }
 
+    /// The model without an int8 variant, as an operator runs it.
+    static InferenceVariants variantsOf(const NES::CompiledModel& model)
+    {
+        return InferenceVariants{
+            .operatorId = INVALID<OperatorId>,
+            .model = model,
+            .int8Variant = std::nullopt,
+            .maxConfidenceDrop = std::nullopt,
+            .activeBatchSize = nullptr};
+    }
+
     static ModelTensorAccess makeTensorAccess(
         const NES::CompiledModel& model,
         const std::vector<std::string>& inputFieldNames,
@@ -331,13 +343,13 @@ public:
 
         if (batchSize > 1)
         {
-            BatchInferModelPhysicalOperator inferModel(model, std::move(tensors), toPhysicalSchema(inputSchema), batchSize);
+            BatchInferModelPhysicalOperator inferModel(variantsOf(model), std::move(tensors), toPhysicalSchema(inputSchema), batchSize);
             inferModel.setChild(PhysicalOperator(emit));
             scan.setChild(PhysicalOperator(inferModel));
         }
         else
         {
-            InferModelPhysicalOperator inferModel(model, std::move(tensors));
+            InferModelPhysicalOperator inferModel(variantsOf(model), std::move(tensors));
             inferModel.setChild(PhysicalOperator(emit));
             scan.setChild(PhysicalOperator(inferModel));
         }
@@ -399,7 +411,7 @@ public:
         CompiledExecutablePipelineStage batchingStage(std::make_shared<Pipeline>(PhysicalOperator(scan)), batchingHandlers, options);
 
         auto outputBufRef = LowerSchemaProvider::lowerSchema(bufferSize, outputSchema, MemoryLayoutType::ROW_LAYOUT);
-        CrossBufferBatchInferModelPhysicalOperator inferModel(model, tensors, toPhysicalSchema(inputSchema), batchSize);
+        CrossBufferBatchInferModelPhysicalOperator inferModel(variantsOf(model), tensors, toPhysicalSchema(inputSchema), batchSize);
         inferModel.setChild(PhysicalOperator(EmitPhysicalOperator(OperatorHandlerId(1), outputBufRef)));
         std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>> inferenceHandlers{
             {OperatorHandlerId(1), std::make_shared<EmitOperatorHandler>()}, {handlerId, handler}};
@@ -1160,7 +1172,8 @@ TEST_F(InferModelPhysicalOperatorTest, CrossBufferBatchedAffine)
 
         /// CrossBufferBatchInferModel -> Emit
         auto outputBufRef = LowerSchemaProvider::lowerSchema(bufferSize, outputSchema, MemoryLayoutType::ROW_LAYOUT);
-        CrossBufferBatchInferModelPhysicalOperator inferModel(*affineModel, affineTensors, toPhysicalSchema(inputSchema), batchSize);
+        CrossBufferBatchInferModelPhysicalOperator inferModel(
+            variantsOf(*affineModel), affineTensors, toPhysicalSchema(inputSchema), batchSize);
         inferModel.setChild(PhysicalOperator(EmitPhysicalOperator(OperatorHandlerId(1), outputBufRef)));
         std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>> inferenceHandlers{
             {OperatorHandlerId(1), std::make_shared<EmitOperatorHandler>()}, {handlerId, handler}};
@@ -1346,7 +1359,8 @@ TEST_F(InferModelPhysicalOperatorTest, CrossBufferBatchedAffineConcurrent)
         ASSERT_EQ(recordsInBatches, inputs.size());
 
         auto outputBufRef = LowerSchemaProvider::lowerSchema(bufferSize, outputSchema, MemoryLayoutType::ROW_LAYOUT);
-        CrossBufferBatchInferModelPhysicalOperator inferModel(*affineModel, affineTensors, toPhysicalSchema(inputSchema), batchSize);
+        CrossBufferBatchInferModelPhysicalOperator inferModel(
+            variantsOf(*affineModel), affineTensors, toPhysicalSchema(inputSchema), batchSize);
         inferModel.setChild(PhysicalOperator(EmitPhysicalOperator(OperatorHandlerId(1), outputBufRef)));
         std::unordered_map<OperatorHandlerId, std::shared_ptr<OperatorHandler>> inferenceHandlers{
             {OperatorHandlerId(1), std::make_shared<EmitOperatorHandler>()}, {handlerId, handler}};

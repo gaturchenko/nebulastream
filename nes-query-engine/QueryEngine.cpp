@@ -867,7 +867,7 @@ QueryEngine::QueryEngine(
         auto& workerStatistics = runtimeStatisticsOfPool->getWorkerStatistics();
         /// The terminator thread also executes tasks, see `ThreadPool::terminatorThreadId`.
         workerStatistics.setup(config.numberOfWorkerThreads + 1);
-        workerStatistics.setGaugeProvider(
+        workerStatistics.setCurrentValuesReader(
             [pool = threadPool.get(), buffers = bufferManager.get()](WorkerSnapshot& snapshot)
             {
                 snapshot.threads = static_cast<int64_t>(pool->numberOfThreads());
@@ -908,8 +908,8 @@ QueryEngine::~QueryEngine()
 {
     if (threadPool->runtimeStatistics != nullptr)
     {
-        /// The gauges read the thread pool and the buffer manager, which the members destroy after this body.
-        threadPool->runtimeStatistics->getWorkerStatistics().resetGaugeProvider();
+        /// The current values are read from the thread pool and the buffer manager, which the members destroy after this body.
+        threadPool->runtimeStatistics->getWorkerStatistics().resetCurrentValuesReader();
     }
     ThreadPool::WorkerThread::id = ThreadPool::terminatorThreadId;
     queryCatalog->clear();

@@ -534,6 +534,12 @@ TEST_F(StatementBinderTest, BindCreateModelOptions)
     EXPECT_EQ(std::get<CreateModelStatement>(*withConfidence).confidenceField, "o1");
     EXPECT_FALSE(std::get<CreateModelStatement>(*withoutOptions).confidenceField.has_value());
 
+    const auto withVariant = binder->parseAndBindSingle(
+        prefix + " SET ('o1' AS INFERENCE.CONFIDENCE, 'smaller' AS INFERENCE.INT8_VARIANT, 0.1 AS INFERENCE.MAX_CONFIDENCE_DROP)");
+    ASSERT_TRUE(withVariant.has_value()) << withVariant.error().what();
+    EXPECT_EQ(std::get<CreateModelStatement>(*withVariant).int8Variant, "smaller");
+    EXPECT_DOUBLE_EQ(std::get<CreateModelStatement>(*withVariant).maxConfidenceDrop.value(), 0.1);
+
     for (const auto* const invalid :
          {" SET (0 AS INFERENCE.BATCH_SIZE)",
           " SET (-2 AS INFERENCE.BATCH_SIZE)",
@@ -542,7 +548,10 @@ TEST_F(StatementBinderTest, BindCreateModelOptions)
           " SET (8 AS INFERENCE.BATCHSIZE)",
           " SET (8 AS SLO.BATCH_SIZE)",
           " SET (1 AS INFERENCE.CONFIDENCE)",
-          " SET ('' AS INFERENCE.CONFIDENCE)"})
+          " SET ('' AS INFERENCE.CONFIDENCE)",
+          " SET (1 AS INFERENCE.INT8_VARIANT)",
+          " SET ('high' AS INFERENCE.MAX_CONFIDENCE_DROP)",
+          " SET (1.5 AS INFERENCE.MAX_CONFIDENCE_DROP)"})
     {
         EXPECT_FALSE(binder->parseAndBindSingle(prefix + invalid).has_value()) << invalid;
     }

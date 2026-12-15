@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 #include <Identifiers/Identifiers.hpp>
+#include <RuntimeStatistics/AdaptivePolicy.hpp>
 #include <RuntimeStatistics/InferenceOperatorStatistics.hpp>
 #include <RuntimeStatistics/PipelineStatistics.hpp>
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
@@ -285,8 +286,8 @@ TEST_F(RuntimeStatisticsTest, GatheredBatchesCountPartialOnes)
 {
     InferenceOperatorStatistics statistics(OperatorId(1), {.model = "", .batchSize = 4, .execution = "", .confidence = std::nullopt});
     statistics.setup(1);
-    statistics.recordGatheredBatch(WorkerThreadId(0), 4, 10ms);
-    statistics.recordGatheredBatch(WorkerThreadId(0), 2, 30ms);
+    statistics.recordGatheredBatch(WorkerThreadId(0), true, 10ms);
+    statistics.recordGatheredBatch(WorkerThreadId(0), false, 30ms);
     const auto snapshot = statistics.snapshot();
     EXPECT_EQ(snapshot.gatheredBatches, 2);
     EXPECT_EQ(snapshot.partialBatches, 1);
@@ -307,12 +308,12 @@ TEST_F(RuntimeStatisticsTest, PipelineCountersSumOverWorkers)
     EXPECT_EQ((statistics.snapshot() - snapshot).tasks, 0);
 }
 
-TEST_F(RuntimeStatisticsTest, WorkerWindowKeepsTheLatestGauges)
+TEST_F(RuntimeStatisticsTest, WorkerWindowKeepsTheLatestCurrentValues)
 {
     WorkerStatistics statistics;
     statistics.setup(2);
     int64_t queued = 7;
-    statistics.setGaugeProvider([&queued](WorkerSnapshot& snapshot) { snapshot.queuedInternalTasks = queued; });
+    statistics.setCurrentValuesReader([&queued](WorkerSnapshot& snapshot) { snapshot.queuedInternalTasks = queued; });
     statistics.startTask(WorkerThreadId(0));
     statistics.finishTask(WorkerThreadId(0));
     const auto earlier = statistics.snapshot();
@@ -333,7 +334,7 @@ TEST_F(RuntimeStatisticsTest, WorkerWindowKeepsTheLatestGauges)
     EXPECT_EQ(delta.queuedInternalTasks, 3);
     EXPECT_EQ(delta.availableBuffers, -1);
 
-    statistics.resetGaugeProvider();
+    statistics.resetCurrentValuesReader();
     EXPECT_EQ(statistics.snapshot().queuedInternalTasks, -1);
 }
 
@@ -382,6 +383,161 @@ TEST_F(RuntimeStatisticsTest, BackpressureCountsBlockedTimeIncludingWaitsInProgr
     EXPECT_EQ(after.blockedWaits, 1);
     EXPECT_GE(after.blockedNanos, during.blockedNanos);
     EXPECT_EQ((after - during).blockedWaits, 0);
+}
+
+TEST_F(RuntimeStatisticsTest, ActiveSettingStartsNewEpochs)
+{
+    InferenceOperatorStatistics statistics(OperatorId(1), {.model = "", .batchSize = 8, .execution = "", .confidence = std::nullopt});
+    statistics.setup(1);
+    const auto initial = statistics.snapshot();
+    EXPECT_EQ(initial.activeBatchSize, 8);
+    EXPECT_FALSE(initial.activeInt8);
+    EXPECT_EQ(initial.epoch, 0);
+
+    statistics.setActiveSetting(2, true);
+    const auto switched = statistics.snapshot();
+    EXPECT_EQ(switched.activeBatchSize, 2);
+    EXPECT_TRUE(switched.activeInt8);
+    EXPECT_EQ(switched.epoch, 1);
+    /// A window keeps the setting of its latest snapshot.
+    EXPECT_EQ((switched - initial).epoch, 1);
+    EXPECT_EQ((switched - initial).activeBatchSize, 2);
+}
+
+namespace
+{
+InferenceOperatorSignals
+operatorSignals(const InferenceSetting active, const std::optional<double> meanBatch, const std::optional<double> confidence)
+{
+    return InferenceOperatorSignals{
+        .queryId = QueryId(1),
+        .operatorId = OperatorId(2),
+        .active = active,
+        .candidateBatchSizes = {1, 2, 4, 8},
+        .hasInt8Variant = true,
+        .maxConfidenceDrop = 0.05,
+        .switching = false,
+        .meanBatch = meanBatch,
+        .meanConfidence = confidence,
+        .modelBusyCores = 1.0};
+}
+
+WorkerSignals load(const double utilization)
+{
+    return WorkerSignals{.utilization = utilization, .maxBlockedFraction = 0};
+}
+}
+
+TEST_F(RuntimeStatisticsTest, PolicyEscalatesFreeLeversFirstWithHysteresis)
+{
+    AdaptivePolicyConfiguration configuration;
+    configuration.overloadEvaluations = 2;
+    configuration.cooldown = 5000ms;
+    AdaptivePolicy policy(configuration);
+    auto now = std::chrono::steady_clock::now();
+
+    /// One overloaded evaluation is not enough.
+    EXPECT_TRUE(policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 2, .int8 = false}, 2.0, 0.9)}).empty());
+    /// The second one grows the batch size, as the batches fill.
+    now += 500ms;
+    const auto grow = policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 2, .int8 = false}, 2.0, 0.9)});
+    ASSERT_EQ(grow.size(), 1);
+    EXPECT_EQ(grow.front().to, (InferenceSetting{.batchSize = 4, .int8 = false}));
+
+    /// Within the cooldown, nothing happens.
+    now += 500ms;
+    EXPECT_TRUE(policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 4, .int8 = false}, 1.5, 0.9)}).empty());
+
+    /// After it, batches that do not fill leave int8 as the only lever.
+    now += 5000ms;
+    const auto int8 = policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 4, .int8 = false}, 1.5, 0.9)});
+    ASSERT_EQ(int8.size(), 1);
+    EXPECT_EQ(int8.front().to, (InferenceSetting{.batchSize = 4, .int8 = true}));
+    EXPECT_NEAR(policy.getBaseline(QueryId(1), OperatorId(2)).value(), 0.9, 1e-9);
+}
+
+TEST_F(RuntimeStatisticsTest, PolicyNeedsABaselineForInt8)
+{
+    AdaptivePolicyConfiguration configuration;
+    configuration.overloadEvaluations = 1;
+    AdaptivePolicy policy(configuration);
+    const auto now = std::chrono::steady_clock::now();
+    /// No confidences yet and batches that do not fill: there is nothing the policy may do.
+    EXPECT_TRUE(policy.evaluate(now, load(0.99), {operatorSignals({.batchSize = 8, .int8 = false}, 1.0, std::nullopt)}).empty());
+    /// Backpressure is overload as well.
+    const auto decisions = policy.evaluate(
+        now + 10s,
+        WorkerSignals{.utilization = 0.3, .maxBlockedFraction = 0.2},
+        {operatorSignals({.batchSize = 8, .int8 = false}, 1.0, 0.8)});
+    ASSERT_EQ(decisions.size(), 1);
+    EXPECT_TRUE(decisions.front().to.int8);
+}
+
+TEST_F(RuntimeStatisticsTest, PolicyGuardRevertsInt8AndBlocksIt)
+{
+    AdaptivePolicyConfiguration configuration;
+    configuration.overloadEvaluations = 1;
+    configuration.int8BlockAfterGuard = 30000ms;
+    AdaptivePolicy policy(configuration);
+    auto now = std::chrono::steady_clock::now();
+    /// Learn the baseline 0.9 under the declared model.
+    EXPECT_FALSE(policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 8, .int8 = false}, 1.0, 0.9)}).empty());
+
+    /// Within the allowed drop, int8 stays, even under overload.
+    now += 10s;
+    EXPECT_TRUE(policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 8, .int8 = true}, 1.0, 0.86)}).empty());
+    /// Beyond it, the guard switches back at once, whatever the load.
+    now += 1s;
+    const auto guard = policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 8, .int8 = true}, 1.0, 0.8)});
+    ASSERT_EQ(guard.size(), 1);
+    EXPECT_FALSE(guard.front().to.int8);
+
+    /// Int8 stays off while it is blocked, though the load still asks for it.
+    now += 10s;
+    EXPECT_TRUE(policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 8, .int8 = false}, 1.0, 0.9)}).empty());
+    now += 30s;
+    const auto again = policy.evaluate(now, load(0.95), {operatorSignals({.batchSize = 8, .int8 = false}, 1.0, 0.9)});
+    ASSERT_EQ(again.size(), 1);
+    EXPECT_TRUE(again.front().to.int8);
+}
+
+TEST_F(RuntimeStatisticsTest, PolicyRelaxesAccuracyFirstThenShrinks)
+{
+    AdaptivePolicyConfiguration configuration;
+    configuration.underloadEvaluations = 3;
+    configuration.cooldown = 0ms;
+    AdaptivePolicy policy(configuration);
+    auto now = std::chrono::steady_clock::now();
+    /// Learn a baseline, so the int8 confidence below passes the guard.
+    EXPECT_TRUE(policy.evaluate(now, load(0.7), {operatorSignals({.batchSize = 8, .int8 = false}, 3.0, 0.9)}).empty());
+
+    std::vector<AdaptiveDecision> decisions;
+    for (int evaluation = 0; evaluation < 3; ++evaluation)
+    {
+        now += 500ms;
+        decisions = policy.evaluate(now, load(0.2), {operatorSignals({.batchSize = 8, .int8 = true}, 3.0, 0.9)});
+    }
+    ASSERT_EQ(decisions.size(), 1);
+    EXPECT_EQ(decisions.front().to, (InferenceSetting{.batchSize = 8, .int8 = false}));
+
+    for (int evaluation = 0; evaluation < 3; ++evaluation)
+    {
+        now += 500ms;
+        decisions = policy.evaluate(now, load(0.2), {operatorSignals({.batchSize = 8, .int8 = false}, 3.0, 0.9)});
+    }
+    ASSERT_EQ(decisions.size(), 1);
+    /// The smallest batch size that holds the mean batch of 3.
+    EXPECT_EQ(decisions.front().to, (InferenceSetting{.batchSize = 4, .int8 = false}));
+}
+
+TEST_F(RuntimeStatisticsTest, PolicyWaitsForASwitchInProgress)
+{
+    AdaptivePolicyConfiguration configuration;
+    configuration.overloadEvaluations = 1;
+    AdaptivePolicy policy(configuration);
+    auto signals = operatorSignals({.batchSize = 2, .int8 = false}, 2.0, 0.9);
+    signals.switching = true;
+    EXPECT_TRUE(policy.evaluate(std::chrono::steady_clock::now(), load(0.99), {signals}).empty());
 }
 
 }

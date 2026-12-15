@@ -142,6 +142,88 @@ const ConfigField<std::string> RUNTIME_STATISTICS_OUTPUT{
     Identifier::parse("runtime_statistics_output"),
     "If set, every sample of the runtime statistics is appended to <value>_inference.csv and <value>_latency.csv.",
     std::string{}};
+
+const ConfigField<bool> ENABLE_ADAPTIVE_CONTROLLER{
+    Identifier::parse("adaptive_controller"),
+    "Adapt the batch size and model (declared or int8 variant) of the inference operators to the load at runtime. Implies "
+    "runtime_statistics.",
+    false};
+
+const ConfigField<uint64_t> ADAPTIVE_CONTROLLER_INTERVAL_MS{
+    Identifier::parse("adaptive_controller_interval_ms"),
+    "How often the adaptive controller evaluates the statistics, in milliseconds.",
+    parsePositiveMillis,
+    uint64_t{500}};
+
+/// A fraction in [0, 1].
+std::expected<double, Exception> parseFraction(const ConfigLiteral& literal)
+{
+    return tryGetDoubleOrInt(literal, expectedType<double>())
+        .and_then(
+            [](const double value) -> std::expected<double, Exception>
+            {
+                if (!(value >= 0.0 && value <= 1.0))
+                {
+                    return std::unexpected{InvalidConfigParameter("the value must be in [0, 1], got {}", value)};
+                }
+                return value;
+            });
+}
+
+std::expected<uint64_t, Exception> parsePositiveCount(const ConfigLiteral& literal)
+{
+    return parsePositiveMillis(literal);
+}
+
+const ConfigField<double> ADAPTIVE_CONTROLLER_OVERLOAD_UTILIZATION{
+    Identifier::parse("adaptive_controller_overload_utilization"),
+    "The utilization of the worker threads above which the adaptive controller considers the worker overloaded.",
+    parseFraction,
+    0.9};
+
+const ConfigField<double> ADAPTIVE_CONTROLLER_UNDERLOAD_UTILIZATION{
+    Identifier::parse("adaptive_controller_underload_utilization"),
+    "The utilization of the worker threads below which the adaptive controller considers the worker underloaded.",
+    parseFraction,
+    0.6};
+
+const ConfigField<uint64_t> ADAPTIVE_CONTROLLER_OVERLOAD_EVALUATIONS{
+    Identifier::parse("adaptive_controller_overload_evaluations"),
+    "How many consecutive evaluations must see overload before the adaptive controller escalates.",
+    parsePositiveCount,
+    uint64_t{2}};
+
+const ConfigField<uint64_t> ADAPTIVE_CONTROLLER_UNDERLOAD_EVALUATIONS{
+    Identifier::parse("adaptive_controller_underload_evaluations"),
+    "How many consecutive evaluations must see underload before the adaptive controller backs off.",
+    parsePositiveCount,
+    uint64_t{20}};
+
+const ConfigField<uint64_t> ADAPTIVE_CONTROLLER_COOLDOWN_MS{
+    Identifier::parse("adaptive_controller_cooldown_ms"),
+    "The least time between two switches of the adaptive controller, in milliseconds.",
+    parsePositiveMillis,
+    uint64_t{5000}};
+
+const ConfigField<double> ADAPTIVE_CONTROLLER_MAX_CONFIDENCE_DROP{
+    Identifier::parse("adaptive_controller_max_confidence_drop"),
+    "The drop of the mean confidence below the declared model's that the int8 variant may cause, for models that do not declare "
+    "INFERENCE.MAX_CONFIDENCE_DROP.",
+    parseFraction,
+    0.05};
+
+const ConfigField<uint64_t> ADAPTIVE_CONTROLLER_CYCLE_MS{
+    Identifier::parse("adaptive_controller_cycle_ms"),
+    "For testing: if positive, the adaptive controller ignores the statistics and cycles every inference operator through all of "
+    "its batch sizes, switching every <value> milliseconds.",
+    [](const ConfigLiteral& literal)
+    { return tryGetOr<int64_t>(literal, expectedType<uint64_t>()).and_then(narrowConfigValue<int64_t, uint64_t>); },
+    uint64_t{0}};
+
+const ConfigField<bool> ADAPTIVE_CONTROLLER_CYCLE_INT8{
+    Identifier::parse("adaptive_controller_cycle_int8"),
+    "For testing: also cycle through the int8 variants with adaptive_controller_cycle_ms.",
+    false};
 /// NOLINTEND(bugprone-throwing-static-initialization)
 
 }
@@ -160,6 +242,16 @@ Schema<QualifiedErasedConfigField, Ordered> SingleNodeWorkerConfiguration::getCo
         RUNTIME_STATISTICS_MIN_SPAN_MS,
         RUNTIME_STATISTICS_MAX_SPAN_MS,
         RUNTIME_STATISTICS_OUTPUT,
+        ENABLE_ADAPTIVE_CONTROLLER,
+        ADAPTIVE_CONTROLLER_INTERVAL_MS,
+        ADAPTIVE_CONTROLLER_OVERLOAD_UTILIZATION,
+        ADAPTIVE_CONTROLLER_UNDERLOAD_UTILIZATION,
+        ADAPTIVE_CONTROLLER_OVERLOAD_EVALUATIONS,
+        ADAPTIVE_CONTROLLER_UNDERLOAD_EVALUATIONS,
+        ADAPTIVE_CONTROLLER_COOLDOWN_MS,
+        ADAPTIVE_CONTROLLER_MAX_CONFIDENCE_DROP,
+        ADAPTIVE_CONTROLLER_CYCLE_MS,
+        ADAPTIVE_CONTROLLER_CYCLE_INT8,
         WorkerConfiguration::getConfigSchema());
 }
 
@@ -171,7 +263,7 @@ SingleNodeWorkerConfiguration SingleNodeWorkerConfiguration::fromConfig(const In
         config.get(ENABLE_GOOGLE_EVENT_TRACE),
         WorkerConfiguration::fromConfig(config),
         config.get(LOG_LEVEL)};
-    if (config.get(ENABLE_RUNTIME_STATISTICS))
+    if (config.get(ENABLE_RUNTIME_STATISTICS) || config.get(ENABLE_ADAPTIVE_CONTROLLER))
     {
         result.runtimeStatistics = RuntimeStatisticsOptions{
             .interval = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_INTERVAL_MS)),
@@ -180,6 +272,19 @@ SingleNodeWorkerConfiguration SingleNodeWorkerConfiguration::fromConfig(const In
             .minimumSpan = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_MIN_SPAN_MS)),
             .maximumSpan = std::chrono::milliseconds(config.get(RUNTIME_STATISTICS_MAX_SPAN_MS)),
             .outputPrefix = config.get(RUNTIME_STATISTICS_OUTPUT)};
+    }
+    if (config.get(ENABLE_ADAPTIVE_CONTROLLER))
+    {
+        result.adaptiveController = AdaptiveControllerOptions{
+            .interval = std::chrono::milliseconds(config.get(ADAPTIVE_CONTROLLER_INTERVAL_MS)),
+            .overloadUtilization = config.get(ADAPTIVE_CONTROLLER_OVERLOAD_UTILIZATION),
+            .underloadUtilization = config.get(ADAPTIVE_CONTROLLER_UNDERLOAD_UTILIZATION),
+            .overloadEvaluations = config.get(ADAPTIVE_CONTROLLER_OVERLOAD_EVALUATIONS),
+            .underloadEvaluations = config.get(ADAPTIVE_CONTROLLER_UNDERLOAD_EVALUATIONS),
+            .cooldown = std::chrono::milliseconds(config.get(ADAPTIVE_CONTROLLER_COOLDOWN_MS)),
+            .defaultMaxConfidenceDrop = config.get(ADAPTIVE_CONTROLLER_MAX_CONFIDENCE_DROP),
+            .cycle = std::chrono::milliseconds(config.get(ADAPTIVE_CONTROLLER_CYCLE_MS)),
+            .cycleInt8 = config.get(ADAPTIVE_CONTROLLER_CYCLE_INT8)};
     }
     return result;
 }

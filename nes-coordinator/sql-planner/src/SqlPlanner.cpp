@@ -280,12 +280,36 @@ PlanOutput SqlPlanner::plan(const std::string_view sql) const
             [](const ShowQueriesStatement& stmt) -> CoordinatorStatement
             { return PlannedShowQueries{.ids = stmt.id.transform([](const QueryId id) { return std::vector{id}; }), .name = stmt.name}; },
             [](const ShowWorkersStatement& stmt) -> CoordinatorStatement { return PlannedShowWorkers{.hostAddr = stmt.host}; },
-            [](const CreateModelStatement& stmt) -> CoordinatorStatement
+            [this](const CreateModelStatement& stmt) -> CoordinatorStatement
             {
                 const auto modelSchema = ModelSchema{.inputs = stmt.inputs, .outputs = stmt.outputs};
                 /// create validates the settings against the model, e.g. a batch size above 1 against its batch dimension.
                 const auto model = RegisteredModel::create(
-                    stmt.name, stmt.path, modelSchema, ModelSettings{.batchSize = stmt.batchSize, .confidenceField = stmt.confidenceField});
+                    stmt.name,
+                    stmt.path,
+                    modelSchema,
+                    ModelSettings{
+                        .batchSize = stmt.batchSize,
+                        .confidenceField = stmt.confidenceField,
+                        .int8Variant = stmt.int8Variant,
+                        .maxConfidenceDrop = stmt.maxConfidenceDrop});
+                if (const auto& variantName = model.getSettings().int8Variant)
+                {
+                    /// The variant replaces the model in a running operator, so it has to be registered already and fit in its place.
+                    const auto variant = catalog->getModel(*variantName);
+                    if (variant.getSchema() != model.getSchema())
+                    {
+                        throw InvalidConfigParameter(
+                            "Model '{}': its INFERENCE.INT8_VARIANT '{}' has a different input or output schema",
+                            model.getName(),
+                            *variantName);
+                    }
+                    if (model.getSettings().batchSize.value_or(1) > 1 and not variant.getImported().supportsBatching())
+                    {
+                        throw InvalidConfigParameter(
+                            "Model '{}': its INFERENCE.INT8_VARIANT '{}' cannot run batched like the model", model.getName(), *variantName);
+                    }
+                }
                 return PlannedCreateModel{
                     .name = model.getName(),
                     .path = model.getPath().string(),

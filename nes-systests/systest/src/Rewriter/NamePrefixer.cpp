@@ -276,6 +276,24 @@ void prefixNames(const SqlParse& parse, antlr4::TokenStreamRewriter& rewriter, c
     {
         prefix(sink->identifier());
     }
+    /// A model names its int8 variant in a string option, e.g. SET ('irisInt8' AS INFERENCE.INT8_VARIANT).
+    for (auto* option : findAll<AntlrSQLParser::NamedConfigExpressionContext>(parse.tree()))
+    {
+        auto* constant = option->constant();
+        if (constant == nullptr or toUpperCase(option->name->getText()) != "INFERENCE.INT8_VARIANT")
+        {
+            continue;
+        }
+        const auto literal = constant->getText();
+        if (literal.size() < 2 or literal.front() != '\'' or literal.back() != '\'')
+        {
+            continue;
+        }
+        if (const auto prefixed = names.prefixed(literal.substr(1, literal.size() - 2)))
+        {
+            rewriter.replace(constant->getStart(), constant->getStop(), fmt::format("'{}'", prefixed->getOriginalString()));
+        }
+    }
     /// A qualified field reference writes the source name before the dot, and the parser checks that it matches the source.
     for (const auto* dereference : findAll<AntlrSQLParser::DereferenceContext>(parse.tree()))
     {

@@ -52,6 +52,9 @@ InferenceOperatorSnapshot InferenceOperatorSnapshot::operator-(const InferenceOp
     delta.gatheredBatches = gatheredBatches - earlier.gatheredBatches;
     delta.partialBatches = partialBatches - earlier.partialBatches;
     delta.gatherNanos = gatherNanos - earlier.gatherNanos;
+    delta.activeBatchSize = activeBatchSize;
+    delta.activeInt8 = activeInt8;
+    delta.epoch = epoch;
     return delta;
 }
 
@@ -121,8 +124,14 @@ size_t confidenceBucket(const float confidence)
 }
 
 InferenceOperatorStatistics::InferenceOperatorStatistics(const OperatorId operatorId, InferenceOperatorConfiguration configuration)
-    : operatorId(operatorId), configuration(std::move(configuration))
+    : operatorId(operatorId), configuration(std::move(configuration)), activeSetting(this->configuration.batchSize & 0x7FFF'FFFFULL)
 {
+}
+
+void InferenceOperatorStatistics::setActiveSetting(const uint64_t batchSize, const bool int8)
+{
+    const auto epoch = (activeSetting.load(std::memory_order_relaxed) >> 32U) + 1;
+    activeSetting.store((epoch << 32U) | (int8 ? 0x8000'0000ULL : 0) | (batchSize & 0x7FFF'FFFFULL), std::memory_order_relaxed);
 }
 
 void InferenceOperatorStatistics::setup(const size_t numberOfWorkerThreads)
@@ -199,11 +208,11 @@ void InferenceOperatorStatistics::recordConfidences(const WorkerThreadId worker,
 }
 
 void InferenceOperatorStatistics::recordGatheredBatch(
-    const WorkerThreadId worker, const uint64_t records, const std::chrono::nanoseconds gatherTime)
+    const WorkerThreadId worker, const bool full, const std::chrono::nanoseconds gatherTime)
 {
     auto& slot = slotOf(worker);
     slot.gatheredBatches.fetch_add(1, std::memory_order_relaxed);
-    if (records < configuration.batchSize)
+    if (!full)
     {
         slot.partialBatches.fetch_add(1, std::memory_order_relaxed);
     }
@@ -216,6 +225,10 @@ InferenceOperatorSnapshot InferenceOperatorStatistics::snapshot() const
     /// The counters are read one by one, so a snapshot may count a call in some counters but not yet in others.
     /// That skews one interval by at most one call per worker and is corrected by the next.
     InferenceOperatorSnapshot result;
+    const auto setting = activeSetting.load(std::memory_order_relaxed);
+    result.activeBatchSize = setting & 0x7FFF'FFFFULL;
+    result.activeInt8 = (setting & 0x8000'0000ULL) != 0;
+    result.epoch = setting >> 32U;
     for (size_t index = 0; index < numberOfSlots; ++index)
     {
         const auto& slot = slots[index];

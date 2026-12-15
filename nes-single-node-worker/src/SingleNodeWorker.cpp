@@ -86,6 +86,24 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
         listener->addQueryEngineListener(runtimeStatisticsSampler);
         builder.setRuntimeStatistics(runtimeStatistics);
         runtimeStatisticsSampler->start();
+
+        if (const auto& controller = configuration.adaptiveController)
+        {
+            AdaptiveControllerConfiguration controllerConfiguration;
+            controllerConfiguration.interval = controller->interval;
+            controllerConfiguration.policy.overloadUtilization = controller->overloadUtilization;
+            controllerConfiguration.policy.underloadUtilization = controller->underloadUtilization;
+            controllerConfiguration.policy.overloadEvaluations = static_cast<uint32_t>(controller->overloadEvaluations);
+            controllerConfiguration.policy.underloadEvaluations = static_cast<uint32_t>(controller->underloadEvaluations);
+            controllerConfiguration.policy.cooldown = controller->cooldown;
+            controllerConfiguration.policy.defaultMaxConfidenceDrop = controller->defaultMaxConfidenceDrop;
+            controllerConfiguration.cycle = controller->cycle;
+            controllerConfiguration.cycleInt8 = controller->cycleInt8;
+            controllerConfiguration.outputPrefix = runtimeStatisticsSampler->getOutputPrefix();
+            adaptiveController
+                = std::make_unique<AdaptiveController>(runtimeStatistics, runtimeStatisticsSampler, std::move(controllerConfiguration));
+            adaptiveController->start();
+        }
     }
     nodeEngine = builder.build(host);
     compiler = std::make_unique<QueryCompilation::QueryCompiler>(configuration.workerConfiguration.defaultQueryExecution);

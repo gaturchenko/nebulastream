@@ -26,6 +26,7 @@
 #include <RuntimeStatistics/RuntimeStatisticsRegistry.hpp>
 
 #include <Util/Pointers.hpp>
+#include <AdaptiveController.hpp>
 #include <CompositeStatisticListener.hpp>
 #include <ErrorHandling.hpp>
 #include <QueryCompiler.hpp>
@@ -50,6 +51,8 @@ class SingleNodeWorker
     /// Null unless the worker collects runtime statistics.
     std::shared_ptr<RuntimeStatisticsRegistry> runtimeStatistics;
     std::shared_ptr<RuntimeStatisticsSampler> runtimeStatisticsSampler;
+    /// Declared after the statistics it reads, so it stops before they are destroyed.
+    std::unique_ptr<AdaptiveController> adaptiveController;
     SharedPtr<NodeEngine> nodeEngine;
     UniquePtr<QueryCompilation::QueryCompiler> compiler;
     SingleNodeWorkerConfiguration configuration;

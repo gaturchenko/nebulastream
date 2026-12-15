@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <DataTypes/UnboundField.hpp>
+#include <Inference/InferenceVariants.hpp>
 #include <Inference/ModelTensorAccess.hpp>
 #include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <Interface/RecordBuffer.hpp>
@@ -33,7 +34,7 @@ namespace NES
 
 namespace detail
 {
-struct ThreadLocalRuntimeWrapper;
+class ThreadLocalRuntimeWrapper;
 }
 
 /// First operator of the cross-buffer batched inference pipeline. Each input buffer carries one batch emitted by the
@@ -44,7 +45,7 @@ class CrossBufferBatchInferModelPhysicalOperator final : public PhysicalOperator
 public:
     /// Counts the model calls in `statistics`, if given, and the worker collects runtime statistics.
     CrossBufferBatchInferModelPhysicalOperator(
-        CompiledModel model,
+        InferenceVariants variants,
         ModelTensorAccess tensors,
         const Schema<QualifiedUnboundField, Ordered>& inputSchema,
         size_t batchSize,

@@ -63,14 +63,27 @@ std::string_view InferModelLogicalOperator::getName() const noexcept
     return NAME;
 }
 
+InferModelLogicalOperator::InferModelLogicalOperator(
+    WeakLogicalOperator self, RegisteredModel model, std::optional<RegisteredModel> int8Variant, LogicalOperator child)
+    : InferModelLogicalOperator(std::move(self), std::move(model), std::move(child))
+{
+    this->int8Variant = std::move(int8Variant);
+}
+
 const RegisteredModel& InferModelLogicalOperator::getModel() const
 {
     return model;
 }
 
+const std::optional<RegisteredModel>& InferModelLogicalOperator::getInt8Variant() const
+{
+    return int8Variant;
+}
+
 bool InferModelLogicalOperator::operator==(const InferModelLogicalOperator& rhs) const
 {
-    return model == rhs.model && getOutputSchema() == rhs.getOutputSchema() && getTraitSet() == rhs.getTraitSet();
+    return model == rhs.model && int8Variant == rhs.int8Variant && getOutputSchema() == rhs.getOutputSchema()
+        && getTraitSet() == rhs.getTraitSet();
 }
 
 /// NOLINTNEXTLINE(readability-convert-member-functions-to-static) — satisfies LogicalOperatorConcept, cannot be static
@@ -205,7 +218,12 @@ LogicalOperator InferModelLogicalOperator::getChild() const
 Reflected Reflector<TypedLogicalOperator<InferModelLogicalOperator>>::operator()(
     const TypedLogicalOperator<InferModelLogicalOperator>& op, const ReflectionContext& context) const
 {
-    return context.reflect(detail::ReflectedInferModelLogicalOperator{.operatorId = op.getId(), .model = context.reflect(op->getModel())});
+    return context.reflect(
+        detail::ReflectedInferModelLogicalOperator{
+            .operatorId = op.getId(),
+            .model = context.reflect(op->getModel()),
+            .int8Variant
+            = op->getInt8Variant().transform([&context](const RegisteredModel& variant) { return context.reflect(variant); })});
 }
 
 Unreflector<TypedLogicalOperator<InferModelLogicalOperator>>::Unreflector(ContextType plan) : plan(std::move(plan))
@@ -215,13 +233,16 @@ Unreflector<TypedLogicalOperator<InferModelLogicalOperator>>::Unreflector(Contex
 TypedLogicalOperator<InferModelLogicalOperator>
 Unreflector<TypedLogicalOperator<InferModelLogicalOperator>>::operator()(const Reflected& rfl, const ReflectionContext& context) const
 {
-    auto [operatorId, model] = context.unreflect<detail::ReflectedInferModelLogicalOperator>(rfl);
+    auto [operatorId, model, int8Variant] = context.unreflect<detail::ReflectedInferModelLogicalOperator>(rfl);
     auto children = plan->getChildrenFor(operatorId, context);
     if (children.size() != 1)
     {
         throw CannotDeserialize("InferModelLogicalOperator requires exactly one child, but got {}", children.size());
     }
-    return TypedLogicalOperator<InferModelLogicalOperator>{context.unreflect<RegisteredModel>(model), std::move(children.at(0))};
+    return TypedLogicalOperator<InferModelLogicalOperator>{
+        context.unreflect<RegisteredModel>(model),
+        int8Variant.transform([&context](const Reflected& variant) { return context.unreflect<RegisteredModel>(variant); }),
+        std::move(children.at(0))};
 }
 
 }

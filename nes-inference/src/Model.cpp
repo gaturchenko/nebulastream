@@ -66,6 +66,8 @@ struct
     /// Absent in plans serialized before model settings existed, which then read as no settings.
     std::optional<uint64_t> batchSize;
     std::optional<std::string> confidenceField;
+    std::optional<std::string> int8Variant;
+    std::optional<double> maxConfidenceDrop;
 };
 }
 
@@ -171,12 +173,15 @@ Reflected Reflector<RegisteredModel>::operator()(const RegisteredModel& model, c
             .inputs = std::make_optional(model.getSchema().inputs),
             .outputs = std::make_optional(model.getSchema().outputs),
             .batchSize = model.getSettings().batchSize,
-            .confidenceField = model.getSettings().confidenceField});
+            .confidenceField = model.getSettings().confidenceField,
+            .int8Variant = model.getSettings().int8Variant,
+            .maxConfidenceDrop = model.getSettings().maxConfidenceDrop});
 }
 
 RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, const ReflectionContext& context) const
 {
-    auto [name, path, imported, inputs, outputs, batchSize, confidenceField] = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
+    auto [name, path, imported, inputs, outputs, batchSize, confidenceField, int8Variant, maxConfidenceDrop]
+        = context.unreflect<detail::ReflectedRegisteredModel>(rfl);
     if (!name.has_value() || !path.has_value() || !imported.has_value() || !inputs.has_value() || !outputs.has_value())
     {
         throw CannotDeserialize("Failed to deserialize RegisteredModel");
@@ -188,7 +193,11 @@ RegisteredModel Unreflector<RegisteredModel>::operator()(const Reflected& rfl, c
         std::filesystem::path(std::move(path).value()),
         context.unreflect<ImportedModel>(imported.value()),
         std::move(schema),
-        ModelSettings{.batchSize = batchSize, .confidenceField = std::move(confidenceField)}};
+        ModelSettings{
+            .batchSize = batchSize,
+            .confidenceField = std::move(confidenceField),
+            .int8Variant = std::move(int8Variant),
+            .maxConfidenceDrop = maxConfidenceDrop}};
 }
 
 RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path path, ModelSchema schema, ModelSettings settings)
@@ -278,6 +287,24 @@ RegisteredModel RegisteredModel::create(std::string name, std::filesystem::path 
                 "Model '{}': the confidence field '{}' must be a FLOAT32 output, not {}", name, wanted, field->getDataType());
         }
         settings.confidenceField = wanted;
+    }
+    if (settings.int8Variant.has_value())
+    {
+        /// Stored in the canonical form of the model's name, under which the catalog finds it.
+        settings.int8Variant = fmt::format("{}", Identifier::parse(*settings.int8Variant));
+        if (*settings.int8Variant == fmt::format("{}", Identifier::parse(name)))
+        {
+            throw InvalidConfigParameter("Model '{}' cannot be its own INFERENCE.INT8_VARIANT", name);
+        }
+    }
+    if (settings.int8Variant.has_value() and not settings.confidenceField.has_value())
+    {
+        throw InvalidConfigParameter(
+            "Model '{}': INFERENCE.INT8_VARIANT needs INFERENCE.CONFIDENCE, which guards the accuracy of the variant", name);
+    }
+    if (settings.maxConfidenceDrop.has_value() and not(*settings.maxConfidenceDrop >= 0.0 and *settings.maxConfidenceDrop <= 1.0))
+    {
+        throw InvalidConfigParameter("Model '{}': INFERENCE.MAX_CONFIDENCE_DROP must be in [0, 1]", name);
     }
 
     return {std::move(name), std::move(path), std::move(*imported), std::move(schema), std::move(settings)};

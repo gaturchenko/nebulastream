@@ -82,6 +82,12 @@ struct InferenceOperatorSnapshot
     uint64_t partialBatches = 0;
     uint64_t gatherNanos = 0;
 
+    /// The setting the operator currently runs with taken from the window's latest snapshot.
+    /// The epoch counts the switches, so a window that spans a switch can be recognized.
+    uint64_t activeBatchSize = 0;
+    bool activeInt8 = false;
+    uint64_t epoch = 0;
+
     /// The events that make a window over these snapshots meaningful.
     [[nodiscard]] uint64_t events() const { return calls; }
 
@@ -128,8 +134,11 @@ public:
     /// Does nothing if the model declares no confidence field.
     void recordConfidences(WorkerThreadId worker, const int8_t* outputTensor, uint64_t records);
 
-    /// Counts a batch of `records` records that cross-buffer batching gathered for `gatherTime`.
-    void recordGatheredBatch(WorkerThreadId worker, uint64_t records, std::chrono::nanoseconds gatherTime);
+    /// Counts a batch that cross-buffer batching gathered for `gatherTime`, `full` if it reached its capacity.
+    void recordGatheredBatch(WorkerThreadId worker, bool full, std::chrono::nanoseconds gatherTime);
+
+    /// Notes that the operator now runs with batch size `batchSize` and the int8 variant if `int8`, which starts a new epoch.
+    void setActiveSetting(uint64_t batchSize, bool int8);
 
     /// The sum of the counters of all workers. May be called while the workers record calls.
     [[nodiscard]] InferenceOperatorSnapshot snapshot() const;
@@ -163,6 +172,9 @@ private:
     OperatorId operatorId;
     InferenceOperatorConfiguration configuration;
     std::atomic<PipelineId::Underlying> pipelineId{INVALID<PipelineId>.getRawValue()};
+    /// The active setting packed into one word: the epoch in the upper 32 bits,
+    /// the int8 flag in bit 31, and the batch size below.
+    std::atomic<uint64_t> activeSetting;
     std::once_flag setupOnce;
     /// Indexed by worker thread id modulo their number.
     /// Two workers that share a slot only contend on it, as every counter is incremented atomically.

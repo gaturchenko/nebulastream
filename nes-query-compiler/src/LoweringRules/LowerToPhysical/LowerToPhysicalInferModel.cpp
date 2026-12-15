@@ -15,7 +15,9 @@
 #include <LoweringRules/LowerToPhysical/LowerToPhysicalInferModel.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -31,6 +33,7 @@
 #include <Inference/BatchInferenceOperatorHandler.hpp>
 #include <Inference/CrossBufferBatchInferModelPhysicalOperator.hpp>
 #include <Inference/CrossBufferBatchingPhysicalOperator.hpp>
+#include <Inference/InferenceVariants.hpp>
 #include <Inference/ModelTensorAccess.hpp>
 #include <Interface/PagedVector/PagedVectorRef.hpp>
 #include <LoweringRules/AbstractLoweringRule.hpp>
@@ -75,6 +78,22 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
         throw CannotLoadModel("Failed to compile model during lowering: {}", compiled.error().message);
     }
     auto model = std::move(*compiled);
+
+    /// The int8 variant is compiled the same way, so an adaptive optimizer on the worker can switch to it.
+    std::optional<CompiledModel> int8Variant;
+    if (const auto& variant = inferModelOp.get().getInt8Variant(); variant.has_value())
+    {
+        auto compiledVariant = compileModel(variant->getImported(), options);
+        if (!compiledVariant)
+        {
+            throw CannotLoadModel(
+                "Failed to compile the int8 variant {} of model {} during lowering: {}",
+                variant->getName(),
+                inferModelOp.get().getModel().getName(),
+                compiledVariant.error().message);
+        }
+        int8Variant = std::move(*compiledVariant);
+    }
 
     /// Create the physical operator. Both input and output field names come from the model's
     /// declared schema. The runtime `record.read` lookup matches by canonical identifier text,
@@ -131,11 +150,18 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
             .execution = fmt::format("{}/{}", magic_enum::enum_name(options.executionMode), magic_enum::enum_name(options.precision)),
             .confidence = std::move(confidence)});
 
+    auto variants = InferenceVariants{
+        .operatorId = logicalOperator.getId(),
+        .model = std::move(model),
+        .int8Variant = std::move(int8Variant),
+        .maxConfidenceDrop = inferModelOp.get().getModel().getSettings().maxConfidenceDrop,
+        .activeBatchSize = std::make_shared<std::atomic<uint64_t>>(batching.has_value() ? batching.value()->batchSize : 1)};
+
     if (!batching.has_value())
     {
         NES_DEBUG("Lowering InferModel operator for model '{}' to InferModelPhysicalOperator", inferModelOp.get().getModel().getName())
         const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
-            InferModelPhysicalOperator(std::move(model), std::move(tensors), std::move(statistics)),
+            InferModelPhysicalOperator(std::move(variants), std::move(tensors), std::move(statistics)),
             physicalInputSchema,
             physicalOutputSchema,
             memoryLayoutType,
@@ -156,7 +182,7 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
             inferModelOp.get().getModel().getName(),
             batchSize)
         const auto wrapper = std::make_shared<PhysicalOperatorWrapper>(
-            BatchInferModelPhysicalOperator(std::move(model), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
+            BatchInferModelPhysicalOperator(std::move(variants), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
             physicalInputSchema,
             physicalOutputSchema,
             memoryLayoutType,
@@ -183,7 +209,8 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
         batchSize,
         getSizeInBytes(tensors.makeBatchLayout(physicalInputSchema)->getSchema()),
         tensors.getInputTupleSize(),
-        statistics);
+        statistics,
+        variants.activeBatchSize);
 
     auto batchingWrapper = std::make_shared<PhysicalOperatorWrapper>(
         CrossBufferBatchingPhysicalOperator(handlerId, tensors, physicalInputSchema),
@@ -196,7 +223,7 @@ LoweringRuleResultSubgraph LowerToPhysicalInferModel::apply(LogicalOperator logi
         PhysicalOperatorWrapper::PipelineLocation::EMIT);
     auto inferenceWrapper = std::make_shared<PhysicalOperatorWrapper>(
         CrossBufferBatchInferModelPhysicalOperator(
-            std::move(model), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
+            std::move(variants), std::move(tensors), physicalInputSchema, batchSize, std::move(statistics)),
         physicalInputSchema,
         physicalOutputSchema,
         memoryLayoutType,

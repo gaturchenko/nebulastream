@@ -26,4 +26,7 @@ if (ENABLE_INFERENCE_TESTS)
 
     add_nes_test_inference(InferenceRuntimeTest InferenceRuntimeTest.cpp)
     target_link_libraries(InferenceRuntimeTest nes-inference-runtime)
+
+    add_nes_test_inference(InferenceRuntimeSwitchTest InferenceRuntimeSwitchTest.cpp)
+    target_link_libraries(InferenceRuntimeSwitchTest nes-inference-runtime nes-executable)
 endif ()

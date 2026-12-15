@@ -213,6 +213,12 @@ struct CreateModelStatement
     std::optional<uint64_t> batchSize;
     /// From SET ('field' AS INFERENCE.CONFIDENCE): the output field that holds the model's confidence in its output.
     std::optional<std::string> confidenceField;
+    /// From SET ('model' AS INFERENCE.INT8_VARIANT): a registered model with the same schema that an adaptive optimizer may
+    /// run instead of this one, trading accuracy for speed.
+    std::optional<std::string> int8Variant;
+    /// From SET (x AS INFERENCE.MAX_CONFIDENCE_DROP): how far the mean confidence may drop below that of this model while
+    /// the int8 variant runs.
+    std::optional<double> maxConfidenceDrop;
 };
 
 struct ShowModelsStatement

@@ -238,6 +238,11 @@ struct ModelSettings
     /// The output field that holds the model's confidence in its output, e.g., must be a scalar FLOAT32 output.
     /// The runtime statistics of the operators that use the model include the distribution of the confidence.
     std::optional<std::string> confidenceField;
+    /// The name of a registered model with the same schema, e.g., its int8 quantization, that an adaptive optimizer may
+    /// run instead while it keeps the confidence within `maxConfidenceDrop`. Needs a confidence field.
+    std::optional<std::string> int8Variant;
+    /// How far the mean confidence may drop below this model's while the int8 variant runs.
+    std::optional<double> maxConfidenceDrop;
 
     bool operator==(const ModelSettings&) const = default;
 };
